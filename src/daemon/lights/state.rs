@@ -132,6 +132,28 @@ impl State {
         Zone::ALL.into_iter().filter(fades).collect()
     }
 
+    /// The zone that the light bar follows while any zone is fading: the most central zone with an
+    /// effect, or else the most central zone in a transition. Effects come first so that the bar
+    /// doesn't leave an effect for a transition that is soon over. While caps lock is on, it's the
+    /// left zone, which is the only one that fades.
+    pub(crate) fn bar_zone(&self) -> Option<Zone> {
+        if self.caps_since.is_some() {
+            return Some(Zone::Left);
+        }
+        let has_effect = |zone: &Zone| match &self.overlays[*zone] {
+            Some(Overlay::Timed { .. }) => true,
+            Some(Overlay::Transition(_)) => false,
+            None => matches!(self.scene[*zone], Setting::Effect(_)),
+        };
+        let in_transition =
+            |zone: &Zone| matches!(self.overlays[*zone], Some(Overlay::Transition(_)));
+        let mut zones = Zone::MIDDLE_FIRST.into_iter();
+        zones
+            .clone()
+            .find(has_effect)
+            .or_else(|| zones.find(in_transition))
+    }
+
     /// What `zone` is set to now. For a zone in a transition, it's the color that the transition
     /// ends on. For a zone with a timed effect, it's that effect.
     pub(crate) fn setting(&self, zone: Zone) -> Setting {
@@ -284,6 +306,8 @@ impl State {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
     use crate::daemon::config::Config;
     use crate::testing::Rig;
@@ -565,6 +589,85 @@ mod tests {
         config.caps.ease = crate::ease::Ease::LINEAR;
         Rig::with(&config)
     }
+
+    // The bar zone
+
+    #[rstest]
+    #[case::rainbow_on_every_zone(&["rainbow"], Some(Center))]
+    #[case::left_plain_and_right_cycling(&["cycle -z right F00 00F"], Some(Right))]
+    #[case::only_left_cycling(&["cycle -z left F00 00F"], Some(Left))]
+    #[case::only_numpad_cycling(&["pulse -z extra F00"], Some(Extra))]
+    #[case::both_edges_cycling(&["pulse -z extra F00", "pulse -z left F00"], Some(Left))]
+    #[case::center_before_right(&["pulse -z right F00", "pulse -z center F00"], Some(Center))]
+    #[case::an_effect_before_a_transition(&["pulse -z extra F00", "color -z center -t 2 F00"], Some(Extra))]
+    #[case::a_timed_effect_before_a_transition(&["pulse -z extra -d 9 F00", "color -z center -t 2 F00"], Some(Extra))]
+    #[case::transitions_only(&["color -z left -t 2 F00", "color -z right -t 2 F00"], Some(Right))]
+    #[case::nothing_fading(&["color F00"], None)]
+    fn the_bar_follows_the_most_central_fading_zone_and_effects_come_first(
+        #[case] lines: &[&str],
+        #[case] expected: Option<Zone>,
+    ) {
+        let mut rig = Rig::new();
+        for line in lines {
+            rig.kbdrgb(line);
+        }
+        assert_eq!(rig.state.bar_zone(), expected);
+        let fading = rig.state.fading();
+        assert!(expected.is_none_or(|zone| fading.contains(&zone)));
+    }
+
+    #[test]
+    fn the_bar_zone_is_always_a_fading_zone_and_only_missing_when_nothing_fades() {
+        let choices = ["color F00", "color -t 2 F00", "pulse F00", "pulse -d 9 F00"];
+        for combination in 0..256 {
+            let mut rig = Rig::new();
+            for zone in Zone::ALL {
+                let choice = choices[combination >> (2 * zone.index()) & 3];
+                rig.kbdrgb(&format!("{choice} -z {zone}"));
+            }
+            let fading = rig.state.fading();
+            match rig.state.bar_zone() {
+                Some(zone) => assert!(fading.contains(&zone), "{combination}"),
+                None => assert!(fading.is_empty(), "{combination}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_bar_zone_does_not_depend_on_the_colors_of_the_moment() {
+        let mut rig = Rig::new();
+        rig.kbdrgb("rainbow -z left");
+        rig.kbdrgb("cycle -z right F00 00F");
+        for _ in 0..100 {
+            assert_eq!(rig.state.bar_zone(), Some(Right));
+            rig.wait(0.13);
+        }
+    }
+
+    #[test]
+    fn the_bar_zone_changes_when_its_effect_ends_or_is_replaced() {
+        let mut rig = Rig::new();
+        rig.kbdrgb("rainbow -z left");
+        rig.kbdrgb("pulse -z right F00");
+        rig.kbdrgb("pulse -z center -d 3 F00");
+        assert_eq!(rig.state.bar_zone(), Some(Center));
+        rig.wait(3.5);
+        assert_eq!(rig.state.bar_zone(), Some(Right));
+        rig.kbdrgb("color -z right 00FF00");
+        assert_eq!(rig.state.bar_zone(), Some(Left));
+    }
+
+    #[test]
+    fn the_bar_follows_the_left_zone_while_caps_lock_is_on() {
+        let mut rig = Rig::new();
+        rig.kbdrgb("rainbow");
+        rig.state.set_caps_lock(true, rig.now);
+        assert_eq!(rig.state.bar_zone(), Some(Left));
+        rig.state.set_caps_lock(false, rig.now);
+        assert_eq!(rig.state.bar_zone(), Some(Center));
+    }
+
+    // Caps lock
 
     #[test]
     fn caps_lock_fades_the_left_zone_and_turns_the_others_white() {

@@ -20,6 +20,9 @@ impl Zone {
     /// Every zone, from left to right across the keyboard.
     pub(crate) const ALL: [Zone; 4] = [Zone::Left, Zone::Center, Zone::Right, Zone::Extra];
 
+    /// Every zone, from the middle of the keyboard out to its edges.
+    pub(crate) const MIDDLE_FIRST: [Zone; 4] = [Zone::Center, Zone::Right, Zone::Left, Zone::Extra];
+
     /// The zone's name in the driver's color files, in `kbdrgb --zone`, and in the state file.
     pub(crate) const fn name(self) -> &'static str {
         match self {
@@ -169,6 +172,15 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "\"top\" isn't a zone. Use left, center, right, extra (the numpad), or all."
+        );
+    }
+
+    #[test]
+    fn middle_first_has_every_zone() {
+        assert!(
+            Zone::ALL
+                .iter()
+                .all(|zone| Zone::MIDDLE_FIRST.contains(zone))
         );
     }
 

@@ -16,7 +16,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 use std::{fmt, io};
 
-use self::output::Output;
+use self::output::{Output, bar_last};
 use self::state::{Changed, State};
 use self::store::Store;
 use crate::action::Action;
@@ -143,17 +143,28 @@ impl<W: LedWriter> Lights<W> {
         self.save_if_changed(&changed);
     }
 
+    /// The zone that the light bar follows after a change to `changed`. While nothing is fading,
+    /// it's the most central zone that changed.
+    fn bar_zone(&self, changed: &[Zone]) -> Option<Zone> {
+        self.state.bar_zone().or_else(|| {
+            Zone::MIDDLE_FIRST
+                .into_iter()
+                .find(|zone| changed.contains(zone))
+        })
+    }
+
     /// Draws a fade frame. It first ends the transitions and timed effects whose time is up, and
     /// their last colors are written right away.
     fn tick(&mut self, now: Instant) {
         let ended = self.state.expire(now);
-        for &zone in &ended.zones {
+        let bar = self.bar_zone(&ended.zones);
+        for zone in bar_last(&ended.zones, bar) {
             self.output.show(zone, self.state.color_at(zone, now), now);
         }
         let fading = self.state.fading();
         let state = &self.state;
         self.output
-            .frame(&fading, |zone| state.color_at(zone, now), now);
+            .frame(&fading, bar, |zone| state.color_at(zone, now), now);
         self.output.schedule(&fading, now);
         if !ended.zones.is_empty() {
             let colors: Vec<String> = ended
@@ -167,8 +178,12 @@ impl<W: LedWriter> Lights<W> {
     }
 
     fn draw(&mut self, zones: &[Zone], now: Instant) {
-        for &zone in zones {
+        let bar = self.bar_zone(zones);
+        for zone in bar_last(zones, bar) {
             self.output.draw(zone, self.state.color_at(zone, now), now);
+        }
+        if let Some(bar) = bar {
+            self.output.end_on(bar, self.state.color_at(bar, now), now);
         }
         self.output.schedule(&self.state.fading(), now);
     }
@@ -259,12 +274,13 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
+    use rstest::rstest;
     use serde_json::{Value, json};
 
     use super::*;
     use crate::daemon::config::Config;
     use crate::testing::{FakeLeds, actions, lights};
-    use crate::zone::Zone::{Center, Left, Right};
+    use crate::zone::Zone::{Center, Extra, Left, Right};
 
     /// Lights that write to fake LEDs and save to a temporary directory.
     struct Fixture {
@@ -495,7 +511,7 @@ mod tests {
     }
 
     #[test]
-    fn four_fading_zones_share_30_writes_a_second() {
+    fn four_fading_zones_share_30_writes_a_second_in_batches() {
         let mut fixture = Fixture::new();
         fixture.kbdrgb("rainbow");
         let writes = fixture.run_for(10.0);
@@ -504,14 +520,20 @@ mod tests {
             "{} writes in 10 seconds",
             writes.len()
         );
-        let closest = writes
+        let (batches, rest) = writes.as_chunks::<4>();
+        assert_eq!(rest, []);
+        for batch in batches {
+            assert!(batch.iter().all(|(at, _)| *at == batch[0].0), "{batch:?}");
+            assert_eq!(batch[3].1, Center);
+        }
+        let closest = batches
             .windows(2)
-            .map(|pair| pair[1].0.saturating_sub(pair[0].0))
+            .map(|pair| pair[1][0].0.saturating_sub(pair[0][0].0))
             .min()
             .unwrap();
         assert!(
-            closest >= Duration::from_nanos(1_000_000_000 / 30),
-            "two writes {closest:?} apart"
+            closest >= Duration::from_nanos(1_000_000_000 / 30) * 4,
+            "two batches {closest:?} apart"
         );
         let counts = Zone::ALL.map(|zone| writes_to(&writes, zone));
         assert!(
@@ -523,6 +545,127 @@ mod tests {
             zones.sort_unstable();
             assert_eq!(zones, [0, 1, 2, 3], "the zones take turns");
         }
+    }
+
+    /// The zone that was written last at each moment that had a write.
+    fn ends(writes: &[(Duration, Zone)]) -> Vec<Zone> {
+        writes
+            .chunk_by(|a, b| a.0 == b.0)
+            .filter_map(|group| group.last().map(|&(_, zone)| zone))
+            .collect()
+    }
+
+    #[rstest]
+    #[case::slow(&["rainbow -t 10"], Center)]
+    #[case::fast(&["rainbow -t 0.1"], Center)]
+    #[case::unrelated(&["cycle -z left -t 0.3 F00 0F0", "pulse -z right 00F", "rainbow -z extra -t 4"], Right)]
+    #[case::the_bar_zone_is_the_slowest(&["rainbow -t 0.2", "cycle -z center -t 60 F00 F10"], Center)]
+    #[case::a_transition_while_another_zone_cycles(&["rainbow -z left", "color -z center -t 5 F00"], Left)]
+    fn every_group_of_writes_ends_on_the_bar_zone(#[case] lines: &[&str], #[case] bar: Zone) {
+        let mut fixture = Fixture::new();
+        for line in lines {
+            fixture.kbdrgb(line);
+        }
+        let writes = fixture.run_for(20.0);
+        assert!(ends(&writes).iter().all(|&zone| zone == bar), "{writes:?}");
+        for zone in fixture.lights.state.fading() {
+            assert!(writes_to(&writes, zone) > 0, "{zone} was never written");
+        }
+        assert!(writes.len() <= 20 * 30 + 4, "{} writes", writes.len());
+    }
+
+    /// If each zone had its own frames, the bar zone would be written again after each of them.
+    #[test]
+    fn effects_started_at_different_times_are_written_in_the_same_batches() {
+        let mut fixture = Fixture::new();
+        for (zone, color) in [("left", "F00"), ("center", "0F0"), ("right", "00F")] {
+            fixture.kbdrgb(&format!("cycle -z {zone} {color} FFF"));
+            fixture.run_for(0.037);
+        }
+        let writes = fixture.run_for(10.0);
+        let counts = Zone::ALL.map(|zone| writes_to(&writes, zone));
+        assert!(
+            counts[..3].iter().all(|count| (90..=110).contains(count)),
+            "{counts:?}"
+        );
+    }
+
+    #[test]
+    fn one_fading_zone_causes_no_writes_to_other_zones() {
+        for zone in Zone::ALL {
+            let mut fixture = Fixture::new();
+            fixture.kbdrgb(&format!("cycle -z {zone} F00 00F"));
+            let writes = fixture.run_for(5.0);
+            assert_eq!(writes_to(&writes, zone), writes.len());
+        }
+    }
+
+    #[rstest]
+    #[case::the_whole_keyboard("color F00", Center)]
+    #[case::one_zone("color -z extra F00", Extra)]
+    #[case::the_start_of_an_effect("rainbow -z right", Right)]
+    fn a_command_ends_on_the_bar_zone(#[case] line: &str, #[case] bar: Zone) {
+        let mut fixture = Fixture::new();
+        fixture.leds.take();
+        fixture.kbdrgb(line);
+        assert_eq!(fixture.leds.take().last().unwrap().0, bar);
+    }
+
+    #[test]
+    fn a_color_set_while_another_zone_cycles_is_followed_by_the_bar_zone() {
+        let mut fixture = Fixture::new();
+        fixture.kbdrgb("cycle -z left F00 00F");
+        fixture.leds.take();
+        fixture.kbdrgb("color -z center 00FF00");
+        let zones: Vec<Zone> = fixture.leds.take().into_iter().map(|w| w.0).collect();
+        assert_eq!(zones, [Center, Left]);
+    }
+
+    #[test]
+    fn startup_undo_redo_and_caps_lock_end_on_the_bar_zone() {
+        let mut fixture = Fixture::new();
+        let end = |fixture: &Fixture| {
+            let writes = fixture.leds.take();
+            assert_eq!(writes.len(), 4);
+            writes[3].0
+        };
+        assert_eq!(end(&fixture), Center);
+        fixture.kbdrgb("pulse -z extra F00");
+        fixture.leds.take();
+        let now = fixture.now;
+        for (command, bar) in [
+            (Command::CapsLock(true), Left),
+            (Command::CapsLock(false), Extra),
+            (Command::Undo, Center),
+            (Command::Redo, Extra),
+        ] {
+            fixture.lights.carry_out(command, now);
+            assert_eq!(end(&fixture), bar);
+        }
+    }
+
+    #[test]
+    fn when_the_bar_zones_effect_ends_the_bar_moves_to_the_next_zone() {
+        let mut fixture = Fixture::new();
+        fixture.kbdrgb("cycle -z left F00 00F");
+        fixture.kbdrgb("pulse -z center -d 2 0F0");
+        assert_eq!(ends(&fixture.run_for(1.5)).last(), Some(&Center));
+        let after = ends(&fixture.run_for(3.0));
+        let moved = after.iter().position(|&zone| zone == Left).unwrap();
+        assert!(after[..moved].iter().all(|&zone| zone == Center));
+        assert!(after[moved..].iter().all(|&zone| zone == Left));
+    }
+
+    #[test]
+    fn fades_that_end_together_end_on_the_most_central_zone() {
+        let mut fixture = Fixture::new();
+        fixture.kbdrgb("color -t 1 F00");
+        let writes = fixture.run_for(2.0);
+        assert_eq!(ends(&writes).last(), Some(&Center));
+        let (end, _) = *writes.last().unwrap();
+        assert_eq!(writes.iter().filter(|(at, _)| *at == end).count(), 4);
+        assert_eq!(fixture.leds.colors(), ["FF0000"; 4]);
+        assert_eq!(fixture.lights.next_due(), None);
     }
 
     #[test]
@@ -557,7 +700,7 @@ mod tests {
         fixture.lights.tick(fixture.now);
         let due = fixture.lights.next_due().unwrap();
         assert!(due + Duration::from_millis(1) > fixture.now);
-        assert!(due <= fixture.now + Duration::from_nanos(1_000_000_000 / 30));
+        assert!(due <= fixture.now + Duration::from_nanos(1_000_000_000 / 30) * 4);
     }
 
     #[test]

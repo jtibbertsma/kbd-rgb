@@ -2,124 +2,122 @@
 
 use std::time::{Duration, Instant};
 
-use crate::zone::{PerZone, Zone};
-
-/// Decides when to write a fading zone's next color, so that fades don't send the keyboard
-/// controller more writes than it can take. A fading zone is written at most once every `frame`.
+/// Decides when to write the fading zones' next colors, so that fades don't send the keyboard
+/// controller more writes than it can take. Every fading zone is drawn in the same frame, so that
+/// their writes are in one batch.
 #[derive(Debug)]
 pub(super) struct Frames {
-    /// The shortest time between two writes to the same fading zone.
+    /// The shortest time between two frames.
     frame: Duration,
-    /// When each zone was last written or picked by [`Frames::next`].
-    drawn: PerZone<Option<Instant>>,
-    /// When any zone was last written.
-    last_write: Option<Instant>,
-    /// When the next fade write is due. `None` means that nothing is fading.
+    /// When the last frame started.
+    last: Option<Instant>,
+    /// The earliest time that the next frame can start, because of the writes before it.
+    gap_over: Option<Instant>,
+    /// When the next frame is due. `None` means that nothing is fading.
     due: Option<Instant>,
 }
 
 impl Frames {
-    /// The shortest time between two fade writes, to any zones. It allows 30 writes a second. At
-    /// 40 a second, the keyboard controller misses some writes. The numpad is written last, so
-    /// its fades look choppy.
+    /// The time that each write of a fade takes up. It allows 30 writes a second. At 40 a second,
+    /// the keyboard controller misses some writes, and fades look choppy.
     pub(super) const MIN_GAP: Duration = Duration::from_nanos(1_000_000_000 / 30);
 
     pub(super) fn new(frame: Duration) -> Self {
         Frames {
             frame,
-            drawn: PerZone::from_fn(|_| None),
-            last_write: None,
+            last: None,
+            gap_over: None,
             due: None,
         }
     }
 
-    /// Records a write to `zone` at `now`.
-    pub(super) fn wrote(&mut self, zone: Zone, now: Instant) {
-        self.drawn[zone] = Some(now);
-        self.last_write = Some(now);
+    /// Makes the next frame wait until `writes` writes that started at `now` have had their time.
+    pub(super) fn leave_gap(&mut self, writes: u32, now: Instant) {
+        self.gap_over = self.gap_over.max(Some(now + Frames::MIN_GAP * writes));
     }
 
-    /// Works out when the next fade write is due, given the zones in `fading`.
-    pub(super) fn schedule(&mut self, fading: &[Zone], now: Instant) {
-        let ready = fading
-            .iter()
-            .map(|&zone| self.drawn[zone].map_or(now, |drawn| drawn + self.frame));
-        let gap_over = self.last_write.map_or(now, |write| write + Frames::MIN_GAP);
-        self.due = ready.min().map(|ready| ready.max(gap_over));
+    /// Works out when the next frame is due, given whether anything is `fading`.
+    pub(super) fn schedule(&mut self, fading: bool, now: Instant) {
+        let ready = self.last.map_or(now, |last| last + self.frame);
+        self.due = fading.then(|| ready.max(self.gap_over.unwrap_or(now)));
     }
 
     pub(super) fn due(&self) -> Option<Instant> {
         self.due
     }
 
-    /// Picks the zone to write at `now`: of the zones in `fading` that were last drawn at least a
-    /// frame ago, the one that has waited the longest.
-    pub(super) fn next(&mut self, fading: &[Zone], now: Instant) -> Option<Zone> {
-        let zone = fading
-            .iter()
-            .copied()
-            .filter(|&zone| self.drawn[zone].is_none_or(|drawn| now >= drawn + self.frame))
-            .min_by_key(|&zone| self.drawn[zone])?;
-        self.drawn[zone] = Some(now);
-        Some(zone)
+    /// Starts a frame at `now`, unless the last one started less than a frame ago. Returns whether
+    /// it did.
+    pub(super) fn start(&mut self, now: Instant) -> bool {
+        let ready = self.last.is_none_or(|last| now >= last + self.frame);
+        if ready {
+            self.last = Some(now);
+        }
+        ready
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::zone::Zone::{Center, Left, Right};
 
     const FRAME: Duration = Duration::from_millis(100);
 
     #[test]
     fn nothing_fading_means_nothing_is_due() {
         let mut frames = Frames::new(FRAME);
-        frames.schedule(&[], Instant::now());
+        frames.schedule(false, Instant::now());
         assert_eq!(frames.due(), None);
     }
 
     #[test]
-    fn a_zone_that_was_never_drawn_is_due_at_once() {
+    fn the_first_frame_is_due_at_once() {
         let now = Instant::now();
         let mut frames = Frames::new(FRAME);
-        frames.schedule(&[Left], now);
+        frames.schedule(true, now);
         assert_eq!(frames.due(), Some(now));
-        assert_eq!(frames.next(&[Left], now), Some(Left));
+        assert!(frames.start(now));
     }
 
     #[test]
-    fn a_zone_is_due_again_a_frame_after_it_was_drawn() {
+    fn the_next_frame_is_due_a_frame_after_the_last_one_started() {
         let now = Instant::now();
         let mut frames = Frames::new(FRAME);
-        frames.wrote(Left, now);
-        frames.schedule(&[Left], now);
+        assert!(frames.start(now));
+        frames.schedule(true, now);
         assert_eq!(frames.due(), Some(now + FRAME));
-        assert_eq!(frames.next(&[Left], now + FRAME / 2), None);
-        assert_eq!(frames.next(&[Left], now + FRAME), Some(Left));
+        assert!(!frames.start(now + FRAME / 2));
+        assert!(frames.start(now + FRAME));
     }
 
     #[test]
-    fn writes_to_different_zones_are_at_least_the_minimum_gap_apart() {
+    fn a_frame_waits_for_the_minimum_gap_after_a_write() {
         let now = Instant::now();
         let mut frames = Frames::new(FRAME);
-        frames.wrote(Left, now);
-        frames.schedule(&[Left, Center], now);
+        frames.leave_gap(1, now);
+        frames.schedule(true, now);
         assert_eq!(frames.due(), Some(now + Frames::MIN_GAP));
     }
 
     #[test]
-    fn the_zone_that_has_waited_the_longest_goes_first() {
-        let start = Instant::now();
+    fn a_batch_leaves_a_gap_for_each_of_its_writes() {
+        let now = Instant::now();
         let mut frames = Frames::new(FRAME);
-        frames.wrote(Left, start + FRAME / 2);
-        frames.wrote(Center, start);
-        frames.wrote(Right, start + FRAME / 4);
-        let fading = [Left, Center, Right];
-        let later = start + FRAME * 2;
-        assert_eq!(frames.next(&fading, later), Some(Center));
-        assert_eq!(frames.next(&fading, later), Some(Right));
-        assert_eq!(frames.next(&fading, later), Some(Left));
-        assert_eq!(frames.next(&fading, later), None);
+        frames.start(now);
+        frames.leave_gap(4, now);
+        frames.leave_gap(1, now);
+        frames.schedule(true, now);
+        assert_eq!(frames.due(), Some(now + Frames::MIN_GAP * 4));
+    }
+
+    #[test]
+    fn writes_outside_a_batch_do_not_add_up_to_a_longer_gap() {
+        let now = Instant::now();
+        let mut frames = Frames::new(FRAME);
+        for _ in 0..100 {
+            frames.leave_gap(1, now);
+        }
+        frames.schedule(true, now);
+        assert_eq!(frames.due(), Some(now + Frames::MIN_GAP));
     }
 }

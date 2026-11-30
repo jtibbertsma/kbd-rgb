@@ -78,6 +78,12 @@ kbdrgb zones "FF0000 0000FF 3 ease-in" 0000FF,FF0000,0.5        # each with its 
 `status` prints each zone's color or effect the same way, including how long a timed effect has left. It
 ends with a `kbdrgb zones` command that sets them all again, so you can keep a combination you like.
 
+The driver also gives the light bar on the back of the laptop the color of the zone that was written
+last. The daemon picks one zone for the light bar to follow, and writes that zone last. While anything
+is fading, it's the most central zone with an effect, or the most central fading zone if no zone has an
+effect. While nothing is fading, it's the most central zone that the last change set. From the most
+central, the order is center, right, left, numpad. While caps lock is on, it's the left zone.
+
 Without the daemon running, `kbdrgb` can only set plain colors, set the brightness, and print the colors.
 
 ### Easing
