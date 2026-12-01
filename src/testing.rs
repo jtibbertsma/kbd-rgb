@@ -1,5 +1,3 @@
-//! Helpers for tests.
-
 use std::collections::VecDeque;
 use std::io;
 use std::path::Path;
@@ -149,7 +147,6 @@ impl FakeLeds {
         last.map(|color| color.map(|color| color.to_string()).unwrap_or_default())
     }
 
-    /// Makes every write fail, or work again.
     pub(crate) fn fail(&self, failing: bool) {
         self.failing.store(failing, Ordering::Relaxed);
     }
@@ -230,7 +227,6 @@ impl FakeDesktop {
         self.state.lock().unwrap().notifications.clone()
     }
 
-    /// Waits until `count` boxes have asked for text.
     pub(crate) fn wait_for_entries(&self, count: usize) {
         wait_for(|| self.state.lock().unwrap().entries.len() >= count);
     }

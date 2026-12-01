@@ -69,7 +69,6 @@ fn stderr_is_the_journal() -> bool {
     stream.to_str() == Some(&format!("{}:{}", stderr.dev(), stderr.ino()))
 }
 
-/// Starts logging.
 pub(super) fn start() {
     let journal = Journal {
         under_systemd: stderr_is_the_journal(),

@@ -15,7 +15,6 @@ use crate::seconds::format_decimal;
 use crate::setting::Period;
 use crate::{leds, request};
 
-/// Where the daemon looks for its settings unless `--config` names another file.
 pub(crate) const DEFAULT_PATH: &str = "/etc/kbd-rgb/config.toml";
 
 /// Every setting. A group of settings is a table in the file, and each part of the daemon is
@@ -47,7 +46,6 @@ pub(crate) struct Palette {
     pub(crate) names: [String; 10],
 }
 
-/// What the keyboard does while caps lock is on.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub(crate) struct CapsLock {
@@ -293,7 +291,6 @@ impl TryFrom<String> for ModKey {
 }
 
 impl fmt::Display for ModKey {
-    /// The inverse of reading it.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = format!("{:?}", self.0);
         f.write_str(name.strip_prefix("KEY_").unwrap_or(&name))

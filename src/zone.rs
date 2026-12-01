@@ -1,5 +1,3 @@
-//! The keyboard's color zones.
-
 use std::fmt;
 use std::ops::{Index, IndexMut};
 use std::str::FromStr;
@@ -33,7 +31,6 @@ impl Zone {
         }
     }
 
-    /// The zone's place in [`Zone::ALL`].
     pub(crate) const fn index(self) -> usize {
         self as usize
     }
@@ -109,7 +106,6 @@ impl From<Target> for String {
     }
 }
 
-/// A value for each zone.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct PerZone<T>([T; 4]);
 

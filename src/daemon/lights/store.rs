@@ -47,7 +47,6 @@ impl Store {
         scene
     }
 
-    /// Saves `scene`.
     pub(crate) fn save(&self, scene: &Scene) -> io::Result<()> {
         let mut saved = Map::new();
         for (zone, setting) in scene.iter() {

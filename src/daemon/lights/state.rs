@@ -85,7 +85,6 @@ impl State {
         &self.scene
     }
 
-    /// The color that `zone` should have at `now`.
     pub(crate) fn color_at(&self, zone: Zone, now: Instant) -> Color {
         match (self.caps_since, zone) {
             (Some(since), Zone::Left) => {

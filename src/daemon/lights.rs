@@ -37,13 +37,11 @@ pub(crate) enum Command {
     },
     Undo,
     Redo,
-    /// Caps lock was turned on or off.
     CapsLock(bool),
 }
 
 enum Message {
     Command(Command),
-    /// Asks what a zone is set to.
     Setting {
         zone: Zone,
         reply: Sender<Setting>,

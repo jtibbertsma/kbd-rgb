@@ -31,7 +31,6 @@ enum Item<'a> {
     Step(Color, Ease),
 }
 
-/// Reads `text` as an action for `target`.
 pub(crate) fn read(text: &str, target: Target) -> Result<Action, TextError> {
     parse(text)?.build(target).map_err(|error| match error {
         ActionError::CurveNeedsTime => TextError::CurveNeedsTime,

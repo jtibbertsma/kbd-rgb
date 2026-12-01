@@ -149,10 +149,8 @@ impl FromStr for StepArgument {
     }
 }
 
-/// What a `kbdrgb` command line asks for.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Invocation {
-    /// A request for the daemon.
     Ask(Request),
     /// A new brightness, which `kbdrgb` writes itself.
     Brightness(u8),
@@ -177,7 +175,6 @@ pub(crate) enum UsageError {
     Action(#[from] crate::action::ActionError),
 }
 
-/// Reads the arguments that follow `kbdrgb` on its command line.
 pub(crate) fn parse<I, T>(arguments: I) -> Result<Invocation, UsageError>
 where
     I: IntoIterator<Item = T>,
@@ -280,7 +277,6 @@ fn fail(error: &dyn std::error::Error) -> ExitCode {
     ExitCode::FAILURE
 }
 
-/// Where `kbdrgb` finds the keyboard and the daemon.
 #[derive(Debug, Clone)]
 struct Paths {
     led: PathBuf,
@@ -328,7 +324,6 @@ impl Failure {
     }
 }
 
-/// How long `kbdrgb` waits for the daemon's answer.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Does what the command line asked for, and returns what to print.
@@ -422,7 +417,6 @@ fn leds_status(files: &LedFiles) -> Result<String, Failure> {
     Ok(text)
 }
 
-/// `words` as arguments for a shell.
 fn quoted(words: &[String]) -> String {
     // Quoting only fails for a word with a NUL byte in it, which no setting has.
     shlex::try_join(words.iter().map(String::as_str)).unwrap_or_else(|_| words.join(" "))
@@ -755,7 +749,6 @@ mod tests {
             carry_out(invocation, &self.paths).map_err(|failure| failure.to_string())
         }
 
-        /// The colors in the LED files.
         fn colors(&self) -> [String; 4] {
             let files = LedFiles::new(&self.paths.led);
             Zone::ALL.map(|zone| files.color(zone).unwrap())

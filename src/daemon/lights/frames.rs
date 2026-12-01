@@ -1,5 +1,3 @@
-//! Spacing out the writes that fades need.
-
 use std::time::{Duration, Instant};
 
 /// Decides when to write the fading zones' next colors, so that fades don't send the keyboard
@@ -36,7 +34,6 @@ impl Frames {
         self.gap_over = self.gap_over.max(Some(now + Frames::MIN_GAP * writes));
     }
 
-    /// Works out when the next frame is due, given whether anything is `fading`.
     pub(super) fn schedule(&mut self, fading: bool, now: Instant) {
         let ready = self.last.map_or(now, |last| last + self.frame);
         self.due = fading.then(|| ready.max(self.gap_over.unwrap_or(now)));

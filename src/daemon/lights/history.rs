@@ -1,5 +1,3 @@
-//! Undo and redo.
-
 use std::collections::VecDeque;
 use std::fmt;
 use std::num::NonZeroUsize;

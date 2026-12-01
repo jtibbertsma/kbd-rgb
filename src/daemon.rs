@@ -283,7 +283,6 @@ impl<K: Keyboard, V: VirtualKeyboard> Forwarder<K, V> {
         }
     }
 
-    /// Reads the keyboard's events and passes on the ones that aren't part of a Menu combo.
     fn forward_keys(&mut self, now: Instant) -> anyhow::Result<()> {
         let events = self.keyboard.read().context("can't read the keyboard")?;
         let mut forwarded = Vec::with_capacity(events.len());
@@ -343,7 +342,6 @@ impl<K: Keyboard, V: VirtualKeyboard> Forwarder<K, V> {
     }
 }
 
-/// The events of `key` being pressed and released.
 fn tap(key: KeyCode) -> [InputEvent; 4] {
     let key_event = |value| InputEvent::new(EventType::KEY.0, key.code(), value);
     let report = InputEvent::new(EventType::SYNCHRONIZATION.0, 0, 0);
@@ -549,7 +547,6 @@ mod tests {
             wait_for(|| self.leds.colors() == expected);
         }
 
-        /// Waits for the main loop to return, and gives what it returned.
         fn finish(&mut self) -> anyhow::Result<()> {
             self.main_loop.take().unwrap().join().unwrap()
         }

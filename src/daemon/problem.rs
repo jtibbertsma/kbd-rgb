@@ -46,14 +46,12 @@ impl Problem {
     }
 }
 
-/// What the problem file holds.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Record {
     key: String,
     /// The number of failed starts in a row with this problem.
     count: u32,
-    /// Whether the desktop user has been notified.
     notified: bool,
 }
 

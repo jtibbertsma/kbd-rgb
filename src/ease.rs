@@ -1,5 +1,3 @@
-//! Easing curves.
-
 use std::fmt;
 use std::str::FromStr;
 

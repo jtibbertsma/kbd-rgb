@@ -57,7 +57,6 @@ pub(crate) fn parse_seconds(text: &str) -> Option<Duration> {
     parse_decimal(text).map(Duration::from_secs_f64)
 }
 
-/// The inverse of [`parse_seconds`].
 pub(crate) fn format_seconds(time: Duration) -> String {
     format_decimal(time.as_secs_f64())
 }

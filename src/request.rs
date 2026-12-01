@@ -30,7 +30,6 @@ pub(crate) enum Request {
     reason = "a response is made once and sent, so its size in memory doesn't matter"
 )]
 pub(crate) enum Response {
-    /// The actions have been run.
     Done,
     Status(PerZone<ZoneStatus>),
     /// The daemon didn't do what was asked, and this says why.
@@ -72,7 +71,6 @@ pub(crate) fn read<T: for<'de> Deserialize<'de>>(
     Ok(serde_json::from_str(&line)?)
 }
 
-/// Writes `message` to `stream` as one line of JSON.
 pub(crate) fn write<T: Serialize>(mut stream: impl Write, message: &T) -> io::Result<()> {
     let mut line = serde_json::to_string(message)?;
     line.push('\n');

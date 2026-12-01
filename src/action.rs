@@ -159,7 +159,6 @@ impl From<TimeLimit> for f64 {
     }
 }
 
-/// Which kind of action a [`Draft`] is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Color,
@@ -217,7 +216,6 @@ pub(crate) enum ActionError {
 }
 
 impl Draft {
-    /// An empty draft, for tests to fill in.
     #[cfg(test)]
     pub(crate) fn new(kind: Kind) -> Self {
         Draft {
@@ -229,7 +227,6 @@ impl Draft {
         }
     }
 
-    /// Checks the draft and turns it into an action for `target`.
     pub(crate) fn build(self, target: Target) -> Result<Action, ActionError> {
         let kind = self.kind;
         let curve = self.ease.unwrap_or(Ease::LINEAR);

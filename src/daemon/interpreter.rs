@@ -1,5 +1,3 @@
-//! Deciding what each key event means, which is how the Menu-key combos work.
-
 use std::collections::HashSet;
 use std::time::Instant;
 
@@ -12,7 +10,6 @@ use crate::ease::Ease;
 use crate::setting::{Cycle, Pattern, Period, Step};
 use crate::zone::{Target, Zone};
 
-/// What a key did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Press {
     Down,
@@ -22,7 +19,6 @@ pub(crate) enum Press {
 }
 
 impl Press {
-    /// Reads the value of a key event.
     pub(crate) fn from_value(value: i32) -> Self {
         match value {
             0 => Press::Up,
@@ -32,16 +28,13 @@ impl Press {
     }
 }
 
-/// Something for the main loop to do in answer to a key event.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Instruction {
     /// Pass the event on to the desktop.
     Forward,
     /// Press and release this key on the virtual keyboard.
     Tap(KeyCode),
-    /// Send this command to the lights.
     Lights(Command),
-    /// Open the color dialog.
     OpenDialog(Target),
 }
 
@@ -96,7 +89,6 @@ impl Interpreter {
         }
     }
 
-    /// Takes one key event, which happened at `now`, and returns what to do about it.
     pub(crate) fn interpret(
         &mut self,
         key: KeyCode,
@@ -127,7 +119,6 @@ impl Interpreter {
         }
     }
 
-    /// The key to hold went down, came up, or repeated.
     fn mod_key(&mut self, press: Press) -> Vec<Instruction> {
         match press {
             Press::Down => {
@@ -145,7 +136,6 @@ impl Interpreter {
         }
     }
 
-    /// A key whose press wasn't passed on repeated or came up.
     fn swallowed_key(&mut self, key: KeyCode, press: Press) -> Vec<Instruction> {
         if press != Press::Up {
             return vec![];
@@ -166,7 +156,6 @@ impl Interpreter {
 }
 
 impl Hold {
-    /// A key went down while Menu is held. `shifted` is whether a Shift key is down too.
     fn key_down(
         &mut self,
         key: KeyCode,
@@ -278,7 +267,6 @@ impl Selection {
     }
 }
 
-/// The palette color that a top-row digit key stands for.
 fn digit(key: KeyCode) -> Option<usize> {
     let digit = match key {
         KeyCode::KEY_0 => 0,
@@ -405,7 +393,6 @@ mod tests {
     use super::*;
     use crate::daemon::config::Config;
 
-    /// A menu, and a time that tests move forward.
     struct Keys {
         interpreter: Interpreter,
         now: Instant,

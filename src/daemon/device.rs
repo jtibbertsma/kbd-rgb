@@ -18,7 +18,6 @@ pub(crate) trait Keyboard: AsFd {
 
 /// The keyboard that the desktop sees in place of the grabbed one.
 pub(crate) trait VirtualKeyboard: AsFd {
-    /// Sends events to the desktop.
     fn write(&mut self, events: &[InputEvent]) -> io::Result<()>;
 
     /// Reads the events that the desktop sent to the keyboard, which are changes to its LEDs.
@@ -167,7 +166,6 @@ impl Uinput {
         Ok(Uinput { handle })
     }
 
-    /// The virtual keyboard's device file, for the log.
     pub(crate) fn path(&self) -> io::Result<PathBuf> {
         self.handle.evdev_path()
     }
@@ -262,7 +260,6 @@ mod tests {
         assert!(caps_lock_on(&pattern), "one LED on");
     }
 
-    /// The name of a virtual keyboard that only this test makes.
     const TEST_NAME: &str = "kbd-rgb test keyboard";
 
     /// The lines that `/proc/bus/input/devices` has for the device named `name`.

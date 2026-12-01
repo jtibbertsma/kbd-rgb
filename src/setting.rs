@@ -63,7 +63,6 @@ impl Pattern {
     }
 }
 
-/// One color of a cycle.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Step {
     pub(crate) color: Color,
@@ -81,7 +80,6 @@ pub(crate) struct Cycle(Vec<Step>);
 pub(crate) struct WrongStepCount;
 
 impl Cycle {
-    /// The most colors in one cycle.
     pub(crate) const MAX_STEPS: usize = 16;
 
     pub(crate) fn new(steps: Vec<Step>) -> Result<Self, WrongStepCount> {

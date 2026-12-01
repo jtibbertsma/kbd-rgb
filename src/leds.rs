@@ -6,10 +6,8 @@ use std::{fs, io};
 use crate::color::Color;
 use crate::zone::Zone;
 
-/// The LED directory that the driver creates.
 pub(crate) const DEFAULT_DIRECTORY: &str = "/sys/class/leds/system76::kbd_backlight";
 
-/// Something that gives a zone a color.
 pub(crate) trait LedWriter {
     fn write(&mut self, zone: Zone, color: Color) -> io::Result<()>;
 }

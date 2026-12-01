@@ -48,7 +48,6 @@ struct WindowState {
     process: Option<Pid>,
 }
 
-/// What a finished process left behind.
 struct Finished {
     status: ExitStatus,
     stdout: String,
