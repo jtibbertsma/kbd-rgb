@@ -159,7 +159,7 @@ fn run(config: &Config, keyboard_path: &Path, desktop: &Arc<dyn Desktop>) -> any
     );
     state.set_caps_lock(device::caps_lock_on(&system.caps_glob), now);
     let output = Output::new(leds.clone(), config.frame, config.visible_step);
-    let (lights, _lights_thread) = lights::spawn(Lights::new(state, output, store, now))
+    let lights = lights::spawn(Lights::new(state, output, store, now))
         .context("can't start the lights thread")?;
 
     let socket = Socket::bind(&system.socket, &leds.color_file(Zone::Left))
@@ -501,7 +501,7 @@ mod tests {
             let leds = FakeLeds::default();
             let state_file = directory.path().join("state.json");
             let lights = crate::testing::lights(config, leds.clone(), &state_file, Instant::now());
-            let (lights, _thread) = lights::spawn(lights).unwrap();
+            let lights = lights::spawn(lights).unwrap();
             let (keyboard, virtual_keyboard) = (FakeDevice::new(), FakeDevice::new());
             let desktop = Arc::new(FakeDesktop::default());
             let stable = Arc::new(AtomicBool::new(false));

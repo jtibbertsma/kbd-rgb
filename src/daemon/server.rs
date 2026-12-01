@@ -155,7 +155,7 @@ mod tests {
                 &state_file,
                 Instant::now(),
             );
-            let (handle, _thread) = crate::daemon::lights::spawn(lights).unwrap();
+            let handle = crate::daemon::lights::spawn(lights).unwrap();
             let socket =
                 Socket::bind(&directory.path().join("run").join("socket"), &color_file).unwrap();
             socket.serve(handle, limits).unwrap();

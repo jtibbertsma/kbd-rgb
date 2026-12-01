@@ -736,7 +736,7 @@ mod tests {
                 &state_file,
                 std::time::Instant::now(),
             );
-            let (lights, _thread) = crate::daemon::lights::spawn(lights).unwrap();
+            let lights = crate::daemon::lights::spawn(lights).unwrap();
             let socket =
                 Socket::bind(&fixture.paths.socket, &files.color_file(Zone::Left)).unwrap();
             let limits = Limits {

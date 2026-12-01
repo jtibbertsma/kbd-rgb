@@ -12,7 +12,7 @@ pub(crate) mod state;
 pub(crate) mod store;
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::Instant;
 use std::{fmt, io};
 
@@ -257,15 +257,15 @@ fn answer<T>(reply: &Sender<T>, answer: T) {
 
 /// Starts the `lights` thread, which owns `lights` from here on. The thread ends when the handle
 /// and all of its clones have been dropped.
-pub(crate) fn spawn<W>(lights: Lights<W>) -> io::Result<(LightsHandle, JoinHandle<()>)>
+pub(crate) fn spawn<W>(lights: Lights<W>) -> io::Result<LightsHandle>
 where
     W: LedWriter + Send + 'static,
 {
     let (sender, inbox) = mpsc::channel();
-    let thread = thread::Builder::new()
+    thread::Builder::new()
         .name("lights".to_owned())
         .spawn(move || lights.serve(&inbox))?;
-    Ok((LightsHandle { sender }, thread))
+    Ok(LightsHandle { sender })
 }
 
 #[cfg(test)]
@@ -732,7 +732,7 @@ mod tests {
 
     // The thread
 
-    fn spawned(config: &Config) -> (LightsHandle, JoinHandle<()>, FakeLeds, tempfile::TempDir) {
+    fn spawned(config: &Config) -> (LightsHandle, FakeLeds, tempfile::TempDir) {
         let directory = tempfile::tempdir().unwrap();
         let leds = FakeLeds::default();
         let lights = lights(
@@ -741,25 +741,22 @@ mod tests {
             &directory.path().join("state.json"),
             Instant::now(),
         );
-        let (handle, thread) = spawn(lights).unwrap();
-        (handle, thread, leds, directory)
+        (spawn(lights).unwrap(), leds, directory)
     }
 
     #[test]
     fn the_thread_carries_out_commands_in_the_order_they_were_sent() {
-        let (handle, thread, leds, _directory) = spawned(&Config::default());
+        let (handle, leds, _directory) = spawned(&Config::default());
         handle.send(run("color FF0000"));
         handle.send(run("color -z left 00FF00"));
         handle.send(Command::Undo);
         handle.sync();
         assert_eq!(leds.colors(), ["FF0000"; 4]);
-        drop(handle);
-        thread.join().unwrap();
     }
 
     #[test]
     fn the_thread_answers_questions_about_the_lights() {
-        let (handle, _thread, _leds, _directory) = spawned(&Config::default());
+        let (handle, _leds, _directory) = spawned(&Config::default());
         handle.send(run("pulse -z right -d 30 00FFAA"));
         let setting = handle.setting(Right).unwrap();
         assert_eq!(text::describe(&setting), "pulse 00FFAA 0.5");
@@ -775,7 +772,7 @@ mod tests {
             frame: Duration::from_millis(5),
             ..Config::default()
         };
-        let (handle, _thread, leds, _directory) = spawned(&config);
+        let (handle, leds, _directory) = spawned(&config);
         handle.send(run("cycle -z left -t 0.1 FF0000 0000FF"));
         handle.sync();
         leds.take();
@@ -787,7 +784,10 @@ mod tests {
 
     #[test]
     fn the_thread_ends_when_every_handle_is_gone() {
-        let (handle, thread, _leds, _directory) = spawned(&Config::default());
+        let lights = Fixture::new().lights;
+        let (sender, inbox) = mpsc::channel();
+        let handle = LightsHandle { sender };
+        let thread = thread::spawn(move || lights.serve(&inbox));
         let clone = handle.clone();
         drop(handle);
         assert!(!thread.is_finished());

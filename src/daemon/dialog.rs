@@ -124,7 +124,7 @@ mod tests {
                 &state_file,
                 Instant::now(),
             );
-            let (lights, _thread) = lights::spawn(lights).unwrap();
+            let lights = lights::spawn(lights).unwrap();
             Fixture {
                 lights,
                 desktop: Arc::new(FakeDesktop::default()),
