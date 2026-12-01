@@ -7,7 +7,7 @@
 //!
 //! Since typing on that keyboard passes through the daemon, a hang in the daemon would stall
 //! typing. So the main thread, which forwards the keys, never waits on anything slow. It decides
-//! what a key means with `menu::Menu`, which only returns what to do, and it hands the slow work
+//! what a key means with `Interpreter`, which only returns what to do, and it hands the slow work
 //! to other threads:
 //!
 //! - The `lights` thread owns the lights. It applies changes, writes colors to the keyboard, and
@@ -23,9 +23,9 @@ pub(crate) mod config;
 pub(crate) mod desktop;
 pub(crate) mod device;
 pub(crate) mod dialog;
+pub(crate) mod interpreter;
 mod journal;
 pub(crate) mod lights;
-pub(crate) mod menu;
 pub(crate) mod problem;
 pub(crate) mod server;
 
@@ -48,11 +48,11 @@ use self::config::{Config, Palette, System};
 use self::desktop::{Desktop, Session};
 use self::device::{Features, Grabbed, Keyboard, Uinput, VirtualKeyboard};
 use self::dialog::DialogHandle;
+use self::interpreter::{Instruction, Interpreter, Press};
 use self::lights::output::Output;
 use self::lights::state::State;
 use self::lights::store::Store;
 use self::lights::{Command, Lights, LightsHandle};
-use self::menu::{Menu, Press};
 use self::problem::Problem;
 use self::server::{Limits, Socket};
 use crate::leds::LedFiles;
@@ -194,7 +194,7 @@ fn run(config: &Config, keyboard_path: &Path, desktop: &Arc<dyn Desktop>) -> any
     let mut forwarder = Forwarder {
         keyboard,
         virtual_keyboard,
-        menu: Menu::new(config.mod_key.0, config.palette.colors),
+        interpreter: Interpreter::new(config.mod_key.0, config.palette.colors),
         lights,
         desktop: Arc::clone(desktop),
         palette: config.palette.clone(),
@@ -231,7 +231,7 @@ fn stop_signals(signals: &[i32]) -> std::io::Result<UnixStream> {
 struct Forwarder<K, V> {
     keyboard: K,
     virtual_keyboard: V,
-    menu: Menu,
+    interpreter: Interpreter,
     lights: LightsHandle,
     desktop: Arc<dyn Desktop>,
     palette: Palette,
@@ -292,12 +292,13 @@ impl<K: Keyboard, V: VirtualKeyboard> Forwarder<K, V> {
                 // A raw scancode comes with each key event, and the desktop only uses the key event.
                 EventSummary::Misc(..) => {}
                 EventSummary::Key(_, key, value) => {
-                    for output in self.menu.key(key, Press::from_value(value), now) {
-                        match output {
-                            menu::Output::Forward => forwarded.push(event),
-                            menu::Output::Tap(key) => forwarded.extend(tap(key)),
-                            menu::Output::Lights(command) => self.lights.send(command),
-                            menu::Output::OpenDialog(target) => self.open_dialog(target),
+                    let press = Press::from_value(value);
+                    for instruction in self.interpreter.interpret(key, press, now) {
+                        match instruction {
+                            Instruction::Forward => forwarded.push(event),
+                            Instruction::Tap(key) => forwarded.extend(tap(key)),
+                            Instruction::Lights(command) => self.lights.send(command),
+                            Instruction::OpenDialog(target) => self.open_dialog(target),
                         }
                     }
                 }
@@ -509,7 +510,7 @@ mod tests {
             let mut forwarder = Forwarder {
                 keyboard: keyboard.clone(),
                 virtual_keyboard: virtual_keyboard.clone(),
-                menu: Menu::new(config.mod_key.0, config.palette.colors),
+                interpreter: Interpreter::new(config.mod_key.0, config.palette.colors),
                 lights,
                 desktop: desktop.clone(),
                 palette: config.palette.clone(),

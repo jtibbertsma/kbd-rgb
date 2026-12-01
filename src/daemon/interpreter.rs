@@ -1,4 +1,4 @@
-//! The Menu-key combos.
+//! Deciding what each key event means, which is how the Menu-key combos work.
 
 use std::collections::HashSet;
 use std::time::Instant;
@@ -34,7 +34,7 @@ impl Press {
 
 /// Something for the main loop to do in answer to a key event.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Output {
+pub(crate) enum Instruction {
     /// Pass the event on to the desktop.
     Forward,
     /// Press and release this key on the virtual keyboard.
@@ -70,10 +70,10 @@ struct Hold {
     selection: Option<Selection>,
 }
 
-/// Turns key events into what to do about them. It does nothing itself: [`Menu::key`] returns the
-/// outputs, and the main loop carries them out.
+/// Turns key events into what to do about them. It does nothing itself: [`Interpreter::interpret`]
+/// returns the instructions, and the main loop carries them out.
 #[derive(Debug)]
-pub(crate) struct Menu {
+pub(crate) struct Interpreter {
     /// The key to hold for the combos.
     mod_key: KeyCode,
     palette: [Color; 10],
@@ -85,9 +85,9 @@ pub(crate) struct Menu {
     shifts: HashSet<KeyCode>,
 }
 
-impl Menu {
+impl Interpreter {
     pub(crate) fn new(mod_key: KeyCode, palette: [Color; 10]) -> Self {
-        Menu {
+        Interpreter {
             mod_key,
             palette,
             hold: None,
@@ -97,7 +97,12 @@ impl Menu {
     }
 
     /// Takes one key event, which happened at `now`, and returns what to do about it.
-    pub(crate) fn key(&mut self, key: KeyCode, press: Press, now: Instant) -> Vec<Output> {
+    pub(crate) fn interpret(
+        &mut self,
+        key: KeyCode,
+        press: Press,
+        now: Instant,
+    ) -> Vec<Instruction> {
         // The Shift keys are tracked whether or not the desktop gets them.
         if matches!(key, KeyCode::KEY_LEFTSHIFT | KeyCode::KEY_RIGHTSHIFT) {
             if press == Press::Up {
@@ -118,12 +123,12 @@ impl Menu {
                 self.swallowed.insert(key);
                 hold.key_down(key, !self.shifts.is_empty(), &self.palette, now)
             }
-            _ => vec![Output::Forward],
+            _ => vec![Instruction::Forward],
         }
     }
 
     /// The key to hold went down, came up, or repeated.
-    fn mod_key(&mut self, press: Press) -> Vec<Output> {
+    fn mod_key(&mut self, press: Press) -> Vec<Instruction> {
         match press {
             Press::Down => {
                 self.hold = Some(Hold::default());
@@ -131,7 +136,7 @@ impl Menu {
             }
             Press::Up => match self.hold.take() {
                 // A tap of Menu on its own is the real Menu key.
-                Some(hold) if !hold.used => vec![Output::Tap(self.mod_key)],
+                Some(hold) if !hold.used => vec![Instruction::Tap(self.mod_key)],
                 // Menu may be let go before the zone key. What was picked still becomes a cycle.
                 Some(mut hold) => hold.finish_cycle(),
                 None => vec![],
@@ -141,7 +146,7 @@ impl Menu {
     }
 
     /// A key whose press wasn't passed on repeated or came up.
-    fn swallowed_key(&mut self, key: KeyCode, press: Press) -> Vec<Output> {
+    fn swallowed_key(&mut self, key: KeyCode, press: Press) -> Vec<Instruction> {
         if press != Press::Up {
             return vec![];
         }
@@ -168,7 +173,7 @@ impl Hold {
         shifted: bool,
         palette: &[Color; 10],
         now: Instant,
-    ) -> Vec<Output> {
+    ) -> Vec<Instruction> {
         self.used = true;
         if key == KeyCode::KEY_BACKSPACE {
             self.selection = None;
@@ -178,7 +183,7 @@ impl Hold {
             } else {
                 Command::Undo
             };
-            return vec![Output::Lights(command)];
+            return vec![Instruction::Lights(command)];
         }
         if let Some(digit) = digit(key) {
             return vec![self.pick(palette[digit], now)];
@@ -187,7 +192,7 @@ impl Hold {
             .selection
             .take_if(|selection| selection.reopen && selection.key == key)
         {
-            return vec![Output::OpenDialog(selection.target)];
+            return vec![Instruction::OpenDialog(selection.target)];
         }
         if let Some(target) = zone_of(key) {
             // A new zone key may arrive while the last one is still held.
@@ -207,7 +212,7 @@ impl Hold {
     }
 
     /// A digit set `color`. Digits only ever set colors. They never select a zone.
-    fn pick(&mut self, color: Color, now: Instant) -> Output {
+    fn pick(&mut self, color: Color, now: Instant) -> Instruction {
         // With no zone selected, a digit colors the whole keyboard.
         let target = self
             .selection
@@ -222,13 +227,13 @@ impl Hold {
             curve: Ease::LINEAR,
         };
         let new_step = !std::mem::replace(&mut self.stepped, true);
-        Output::Lights(Command::Run {
+        Instruction::Lights(Command::Run {
             actions: vec![Action { target, change }],
             new_step,
         })
     }
 
-    fn finish_cycle(&mut self) -> Vec<Output> {
+    fn finish_cycle(&mut self) -> Vec<Instruction> {
         self.selection
             .as_mut()
             .and_then(Selection::finish_cycle)
@@ -240,7 +245,7 @@ impl Hold {
 impl Selection {
     /// Turns the colors picked while the zone key was held into a cycle. The time between the
     /// first two picks is how long each color lasts. Fewer than two picks make no cycle.
-    fn finish_cycle(&mut self) -> Option<Output> {
+    fn finish_cycle(&mut self) -> Option<Instruction> {
         let picks = std::mem::take(&mut self.picks);
         let &[(_, first), (_, second), ..] = &picks[..] else {
             return None;
@@ -266,7 +271,7 @@ impl Selection {
             change,
         }];
         // The digits that picked the colors started the undo step.
-        Some(Output::Lights(Command::Run {
+        Some(Instruction::Lights(Command::Run {
             actions,
             new_step: false,
         }))
@@ -402,7 +407,7 @@ mod tests {
 
     /// A menu, and a time that tests move forward.
     struct Keys {
-        menu: Menu,
+        interpreter: Interpreter,
         now: Instant,
     }
 
@@ -410,16 +415,16 @@ mod tests {
         fn new() -> Self {
             let config = Config::default();
             Keys {
-                menu: Menu::new(config.mod_key.0, config.palette.colors),
+                interpreter: Interpreter::new(config.mod_key.0, config.palette.colors),
                 now: Instant::now(),
             }
         }
 
-        /// Feeds key events to the menu and returns every output, as text. In `events`, `Q+` is Q
-        /// going down, `Q-` is Q coming up, `Q` is both, and `Q*` is a repeat. `M` is the Menu key,
-        /// and `~1.5` waits 1.5 seconds.
+        /// Feeds key events to the interpreter and returns every instruction, as text. In `events`,
+        /// `Q+` is Q going down, `Q-` is Q coming up, `Q` is both, and `Q*` is a repeat. `M` is the
+        /// Menu key, and `~1.5` waits 1.5 seconds.
         fn press(&mut self, events: &str) -> Vec<String> {
-            let mut outputs = Vec::new();
+            let mut instructions = Vec::new();
             for event in events.split_whitespace() {
                 if let Some(seconds) = event.strip_prefix('~') {
                     self.now += Duration::from_secs_f64(seconds.parse().unwrap());
@@ -434,22 +439,27 @@ mod tests {
                 let name = if name == "M" { "COMPOSE" } else { name };
                 let key: KeyCode = format!("KEY_{name}").parse().unwrap();
                 for &press in presses {
-                    outputs.extend(self.menu.key(key, press, self.now).iter().map(describe));
+                    instructions.extend(
+                        self.interpreter
+                            .interpret(key, press, self.now)
+                            .iter()
+                            .map(describe),
+                    );
                 }
             }
-            outputs
+            instructions
         }
     }
 
-    fn describe(output: &Output) -> String {
-        match output {
-            Output::Forward => "forward".to_owned(),
-            Output::Tap(key) => format!("tap {key:?}"),
-            Output::OpenDialog(target) => format!("dialog {target}"),
-            Output::Lights(Command::Undo) => "undo".to_owned(),
-            Output::Lights(Command::Redo) => "redo".to_owned(),
-            Output::Lights(Command::CapsLock(on)) => format!("caps lock {on}"),
-            Output::Lights(Command::Run { actions, new_step }) => {
+    fn describe(instruction: &Instruction) -> String {
+        match instruction {
+            Instruction::Forward => "forward".to_owned(),
+            Instruction::Tap(key) => format!("tap {key:?}"),
+            Instruction::OpenDialog(target) => format!("dialog {target}"),
+            Instruction::Lights(Command::Undo) => "undo".to_owned(),
+            Instruction::Lights(Command::Redo) => "redo".to_owned(),
+            Instruction::Lights(Command::CapsLock(on)) => format!("caps lock {on}"),
+            Instruction::Lights(Command::Run { actions, new_step }) => {
                 let actions: Vec<String> = actions.iter().map(Action::to_string).collect();
                 format!(
                     "{}{}",
@@ -486,8 +496,8 @@ mod tests {
 
     #[test]
     fn a_key_that_was_down_before_menu_is_released_as_usual() {
-        let outputs = Keys::new().press("X+ M+ X- M-");
-        assert_eq!(outputs, ["forward", "forward", "tap KEY_COMPOSE"]);
+        let instructions = Keys::new().press("X+ M+ X- M-");
+        assert_eq!(instructions, ["forward", "forward", "tap KEY_COMPOSE"]);
     }
 
     // Colors
@@ -520,9 +530,9 @@ mod tests {
 
     #[test]
     fn letting_go_of_menu_clears_the_selection() {
-        let outputs = Keys::new().press("M+ Q 3 M- M+ 5");
+        let instructions = Keys::new().press("M+ Q 3 M- M+ 5");
         assert_eq!(
-            outputs,
+            instructions,
             [
                 "new step: color -z left FFFF00",
                 "new step: color -z all 00FFAA"
@@ -532,9 +542,9 @@ mod tests {
 
     #[test]
     fn everything_in_one_hold_of_menu_is_one_undo_step() {
-        let outputs = Keys::new().press("M+ 2 Q 4 K 7 M-");
+        let instructions = Keys::new().press("M+ 2 Q 4 K 7 M-");
         assert_eq!(
-            outputs,
+            instructions,
             [
                 "new step: color -z all FF6600",
                 "color -z left 00FF00",
@@ -571,8 +581,11 @@ mod tests {
 
     #[test]
     fn opening_the_dialog_clears_the_selection() {
-        let outputs = Keys::new().press("M+ Q Q 1");
-        assert_eq!(outputs, ["dialog left", "new step: color -z all FF0000"]);
+        let instructions = Keys::new().press("M+ Q Q 1");
+        assert_eq!(
+            instructions,
+            ["dialog left", "new step: color -z all FF0000"]
+        );
     }
 
     // Undo and redo
@@ -587,15 +600,15 @@ mod tests {
 
     #[test]
     fn shift_held_before_menu_works_too_and_still_reaches_the_desktop() {
-        let outputs = Keys::new().press("RIGHTSHIFT+ M+ BACKSPACE M- RIGHTSHIFT-");
-        assert_eq!(outputs, ["forward", "redo", "forward"]);
+        let instructions = Keys::new().press("RIGHTSHIFT+ M+ BACKSPACE M- RIGHTSHIFT-");
+        assert_eq!(instructions, ["forward", "redo", "forward"]);
     }
 
     #[test]
     fn undo_clears_the_selection_and_ends_the_undo_step() {
-        let outputs = Keys::new().press("M+ Q 9 BACKSPACE 3");
+        let instructions = Keys::new().press("M+ Q 9 BACKSPACE 3");
         assert_eq!(
-            outputs,
+            instructions,
             [
                 "new step: color -z left FF00AA",
                 "undo",
@@ -609,14 +622,14 @@ mod tests {
     #[test]
     fn digits_pressed_while_the_zone_key_is_held_become_a_cycle_when_it_is_let_go() {
         let mut keys = Keys::new();
-        let outputs = keys.press("M+ Q+ 1 ~1.5 3");
+        let instructions = keys.press("M+ Q+ 1 ~1.5 3");
         assert_eq!(
-            outputs,
+            instructions,
             ["new step: color -z left FF0000", "color -z left FFFF00"]
         );
-        let outputs = keys.press("~0.2 7 Q-");
+        let instructions = keys.press("~0.2 7 Q-");
         assert_eq!(
-            outputs,
+            instructions,
             [
                 "color -z left 0000FF",
                 "cycle -z left -t 1.5 FF0000 FFFF00 0000FF"
@@ -628,9 +641,9 @@ mod tests {
     fn after_a_cycle_the_zone_key_starts_over_and_does_not_open_the_dialog() {
         let mut keys = Keys::new();
         keys.press("M+ Q+ 1 ~1.5 3 Q-");
-        let outputs = keys.press("Q+ 4 ~0.5 5 Q-");
+        let instructions = keys.press("Q+ 4 ~0.5 5 Q-");
         assert_eq!(
-            outputs,
+            instructions,
             [
                 "color -z left 00FF00",
                 "color -z left 00FFAA",
@@ -641,9 +654,9 @@ mod tests {
 
     #[test]
     fn digits_pressed_after_the_zone_key_is_let_go_only_set_colors() {
-        let outputs = Keys::new().press("M+ Q 1 ~1 3 Q");
+        let instructions = Keys::new().press("M+ Q 1 ~1 3 Q");
         assert_eq!(
-            outputs,
+            instructions,
             [
                 "new step: color -z left FF0000",
                 "color -z left FFFF00",
@@ -654,24 +667,30 @@ mod tests {
 
     #[test]
     fn one_digit_while_the_zone_key_is_held_only_sets_the_color() {
-        let outputs = Keys::new().press("M+ Q+ 6 Q- Q");
-        assert_eq!(outputs, ["new step: color -z left 0088FF", "dialog left"]);
+        let instructions = Keys::new().press("M+ Q+ 6 Q- Q");
+        assert_eq!(
+            instructions,
+            ["new step: color -z left 0088FF", "dialog left"]
+        );
     }
 
     #[test]
     fn holding_space_cycles_the_whole_keyboard() {
-        let outputs = Keys::new().press("M+ SPACE+ 2 ~2 8 SPACE-");
-        assert_eq!(outputs.last().unwrap(), "cycle -z all -t 2 FF6600 8800FF");
+        let instructions = Keys::new().press("M+ SPACE+ 2 ~2 8 SPACE-");
+        assert_eq!(
+            instructions.last().unwrap(),
+            "cycle -z all -t 2 FF6600 8800FF"
+        );
     }
 
     #[test]
     fn another_zone_key_finishes_the_cycle_of_the_one_that_is_held() {
-        let outputs = Keys::new().press("M+ K+ 1 ~0.5 2 L+ K-");
+        let instructions = Keys::new().press("M+ K+ 1 ~0.5 2 L+ K-");
         assert_eq!(
-            outputs.last().unwrap(),
+            instructions.last().unwrap(),
             "cycle -z center -t 0.5 FF0000 FF6600"
         );
-        assert_eq!(outputs.len(), 3);
+        assert_eq!(instructions.len(), 3);
     }
 
     #[test]
@@ -685,9 +704,9 @@ mod tests {
 
     #[test]
     fn backspace_while_the_zone_key_is_held_drops_the_picked_colors() {
-        let outputs = Keys::new().press("M+ E+ 1 ~1 2 BACKSPACE E-");
+        let instructions = Keys::new().press("M+ E+ 1 ~1 2 BACKSPACE E-");
         assert_eq!(
-            outputs,
+            instructions,
             [
                 "new step: color -z left FF0000",
                 "color -z left FF6600",
@@ -703,8 +722,8 @@ mod tests {
         for digit in (0..10).chain(0..8) {
             keys.press(&format!("~0.25 {digit}"));
         }
-        let outputs = keys.press("E-");
-        let cycle = outputs.last().unwrap();
+        let instructions = keys.press("E-");
+        let cycle = instructions.last().unwrap();
         assert_eq!(
             cycle.split(' ').filter(|word| word.len() == 6).count(),
             16,
@@ -718,9 +737,12 @@ mod tests {
 
     #[test]
     fn letting_go_of_menu_before_the_zone_key_still_starts_the_cycle() {
-        let outputs = Keys::new().press("M+ Z+ 1 ~1 3 M- Z-");
-        assert_eq!(outputs.last().unwrap(), "cycle -z left -t 1 FF0000 FFFF00");
-        assert_eq!(outputs.len(), 3);
+        let instructions = Keys::new().press("M+ Z+ 1 ~1 3 M- Z-");
+        assert_eq!(
+            instructions.last().unwrap(),
+            "cycle -z left -t 1 FF0000 FFFF00"
+        );
+        assert_eq!(instructions.len(), 3);
     }
 
     // The key table
@@ -747,19 +769,25 @@ mod tests {
     #[test]
     fn another_key_can_be_the_one_to_hold() {
         let config = Config::default();
-        let mut menu = Menu::new(KeyCode::KEY_RIGHTMETA, config.palette.colors);
+        let mut interpreter = Interpreter::new(KeyCode::KEY_RIGHTMETA, config.palette.colors);
         let now = Instant::now();
-        assert_eq!(menu.key(KeyCode::KEY_RIGHTMETA, Press::Down, now), []);
-        let outputs = menu.key(KeyCode::KEY_3, Press::Down, now);
         assert_eq!(
-            outputs.iter().map(describe).collect::<Vec<_>>(),
+            interpreter.interpret(KeyCode::KEY_RIGHTMETA, Press::Down, now),
+            []
+        );
+        let instructions = interpreter.interpret(KeyCode::KEY_3, Press::Down, now);
+        assert_eq!(
+            instructions.iter().map(describe).collect::<Vec<_>>(),
             ["new step: color -z all FFFF00"]
         );
         // With another key to hold, Menu is a zone key like its neighbors.
-        assert_eq!(menu.key(KeyCode::KEY_COMPOSE, Press::Down, now), []);
-        let outputs = menu.key(KeyCode::KEY_1, Press::Down, now);
         assert_eq!(
-            outputs.iter().map(describe).collect::<Vec<_>>(),
+            interpreter.interpret(KeyCode::KEY_COMPOSE, Press::Down, now),
+            []
+        );
+        let instructions = interpreter.interpret(KeyCode::KEY_1, Press::Down, now);
+        assert_eq!(
+            instructions.iter().map(describe).collect::<Vec<_>>(),
             ["color -z right FF0000"]
         );
     }
