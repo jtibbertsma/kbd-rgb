@@ -12,7 +12,7 @@
 //!
 //! - The `lights` thread owns the lights. It applies changes, writes colors to the keyboard, and
 //!   draws fade frames. The `lights` module has it.
-//! - The `commands` thread answers the `kbdrgb` command. The `server` module has it.
+//! - The `socket` thread answers the `kbdrgb` command. The `socket` module has it.
 //! - A `dialog` thread shows the color dialog and waits for the user to type in it. The `dialog`
 //!   module has it.
 //! - The `sleep` thread learns from logind when the system is about to sleep and when it has woken
@@ -29,8 +29,8 @@ pub(crate) mod interpreter;
 mod journal;
 pub(crate) mod lights;
 pub(crate) mod problem;
-pub(crate) mod server;
 pub(crate) mod sleep;
+pub(crate) mod socket;
 
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -58,8 +58,8 @@ use self::lights::state::State;
 use self::lights::store::Store;
 use self::lights::{Command, Lights, LightsHandle};
 use self::problem::Problem;
-use self::server::{Limits, Socket};
 use self::sleep::{News, Watch};
+use self::socket::{Limits, Socket};
 use crate::leds::LedFiles;
 use crate::zone::{Target, Zone};
 
@@ -175,7 +175,7 @@ fn run(config: &Config, keyboard_path: &Path, desktop: &Arc<dyn Desktop>) -> any
     };
     socket
         .serve(lights.clone(), limits)
-        .context("can't start the commands thread")?;
+        .context("can't start the socket thread")?;
 
     let device = evdev::Device::open(keyboard_path)
         .with_context(|| format!("can't open the keyboard {}", keyboard_path.display()))?;

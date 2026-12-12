@@ -695,7 +695,7 @@ mod tests {
     struct Fixture {
         paths: Paths,
         directory: tempfile::TempDir,
-        daemon: Option<crate::daemon::server::Socket>,
+        daemon: Option<crate::daemon::socket::Socket>,
     }
 
     impl Fixture {
@@ -719,7 +719,7 @@ mod tests {
         }
 
         fn with_daemon() -> Self {
-            use crate::daemon::server::{Limits, Socket};
+            use crate::daemon::socket::{Limits, Socket};
             let mut fixture = Fixture::without_daemon();
             let files = LedFiles::new(&fixture.paths.led);
             let state_file = fixture.directory.path().join("state.json");

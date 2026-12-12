@@ -47,11 +47,11 @@ impl Socket {
         Ok(socket)
     }
 
-    /// Starts the `commands` thread, which answers one request at a time until the daemon exits.
+    /// Starts the `socket` thread, which answers one request at a time until the daemon exits.
     pub(crate) fn serve(&self, lights: LightsHandle, limits: Limits) -> io::Result<JoinHandle<()>> {
         let listener = self.listener.try_clone()?;
         thread::Builder::new()
-            .name("commands".to_owned())
+            .name("socket".to_owned())
             .spawn(move || {
                 for connection in listener.incoming() {
                     match connection {
