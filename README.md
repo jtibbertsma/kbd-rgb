@@ -219,6 +219,13 @@ device = "keyd virtual keyboard"
 isn't there, the daemon keeps retrying, and you get a desktop notification after a few failed starts.
 `journalctl -u kbd-rgb` has the details.
 
+### Sleep
+
+The daemon gives the keyboard back just before the system sleeps, so that Alt+SysRq works if a suspend
+hangs. It grabs the keyboard again after the system wakes up, once no key is down. Until then, typing
+works and the Menu combos don't. This relies on systemd's logind, so it doesn't happen when something
+suspends the system without logind, such as writing to `/sys/power/state`.
+
 ## Tests
 
 ```sh
@@ -226,7 +233,8 @@ cargo test
 cargo clippy --all-targets
 ```
 
-The tests use fake input devices and LED files, so they don't need root or the hardware. One more test
+The tests use fake input devices and LED files, so they don't need root or the hardware. They need the
+`dbus-daemon` program, which they use to run a private D-Bus with a fake logind on it. One more test
 creates a real virtual keyboard for a moment, which sends no keys. It needs access to `/dev/uinput`,
 and it only runs when asked for:
 

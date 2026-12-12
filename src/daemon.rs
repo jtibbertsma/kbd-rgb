@@ -15,6 +15,8 @@
 //! - The `commands` thread answers the `kbdrgb` command. The `server` module has it.
 //! - A `dialog` thread shows the color dialog and waits for the user to type in it. The `dialog`
 //!   module has it.
+//! - The `sleep` thread learns from logind when the system is about to sleep and when it has woken
+//!   up. The main thread releases the keyboard in between. The `sleep` module has it.
 //!
 //! The colors can be changed in three ways: Menu-key combos, the `kbdrgb` command, and the color
 //! dialog. Each of them produces an `Action` and sends it to the `lights` thread.
@@ -28,7 +30,9 @@ mod journal;
 pub(crate) mod lights;
 pub(crate) mod problem;
 pub(crate) mod server;
+pub(crate) mod sleep;
 
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
@@ -46,7 +50,7 @@ use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 
 use self::config::{Config, Palette, System};
 use self::desktop::{Desktop, Session};
-use self::device::{Features, Grabbed, Keyboard, Uinput, VirtualKeyboard};
+use self::device::{Features, Keyboard, RealKeyboard, Uinput, VirtualKeyboard};
 use self::dialog::DialogHandle;
 use self::interpreter::{Instruction, Interpreter, Press};
 use self::lights::output::Output;
@@ -55,6 +59,7 @@ use self::lights::store::Store;
 use self::lights::{Command, Lights, LightsHandle};
 use self::problem::Problem;
 use self::server::{Limits, Socket};
+use self::sleep::{News, Watch};
 use crate::leds::LedFiles;
 use crate::zone::{Target, Zone};
 
@@ -177,23 +182,26 @@ fn run(config: &Config, keyboard_path: &Path, desktop: &Arc<dyn Desktop>) -> any
     let name = device.name().unwrap_or("unnamed").to_owned();
     let virtual_keyboard = Uinput::create(&system.virtual_name, &Features::of(&device))
         .context("can't create the virtual keyboard")?;
-    // A key that is held when the daemon starts, such as Enter from the command that started it,
-    // gets time to be released. Its release would otherwise come from a different keyboard than
-    // its press did, as the desktop sees it.
+    // The desktop needs a moment to find the virtual keyboard. Keys that are passed on before then
+    // would be lost, so the main loop only starts, and grabs the keyboard, after this.
     thread::sleep(Duration::from_millis(500));
-    let keyboard = Grabbed::grab(device)
-        .with_context(|| format!("can't grab the keyboard {}", keyboard_path.display()))?;
     let forwarding = virtual_keyboard
         .path()
         .map_or_else(|_| "?".into(), |path| path.display().to_string());
     log::info!(
-        "grabbed {} ({name}); forwarding through {forwarding}",
+        "forwarding keys from {} ({name}) through {forwarding}",
         keyboard_path.display()
     );
 
+    let sleep = sleep::spawn(zbus::connection::Builder::system, sleep::RETRY)
+        .context("can't start the sleep thread")?;
+
     let mut forwarder = Forwarder {
-        keyboard,
+        keyboard: RealKeyboard::new(device),
+        grab: Grab::Waiting,
         virtual_keyboard,
+        pressed: BTreeSet::new(),
+        sleep,
         interpreter: Interpreter::new(config.mod_key.0, config.palette.colors),
         lights,
         desktop: Arc::clone(desktop),
@@ -227,10 +235,25 @@ fn stop_signals(signals: &[i32]) -> std::io::Result<UnixStream> {
     Ok(stop)
 }
 
+/// Whether the daemon has the keyboard grabbed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Grab {
+    Held,
+    /// The system is about to sleep, so the desktop gets the keys straight from the keyboard.
+    Released,
+    /// The daemon has started or the system has woken up, and the daemon grabs the keyboard once no
+    /// key is down.
+    Waiting,
+}
+
 /// The main loop and what it works with.
 struct Forwarder<K, V> {
     keyboard: K,
+    grab: Grab,
     virtual_keyboard: V,
+    /// The keys that are down on the virtual keyboard.
+    pressed: BTreeSet<KeyCode>,
+    sleep: Watch,
     interpreter: Interpreter,
     lights: LightsHandle,
     desktop: Arc<dyn Desktop>,
@@ -250,6 +273,9 @@ impl<K: Keyboard, V: VirtualKeyboard> Forwarder<K, V> {
     ) -> anyhow::Result<()> {
         let mut stable = Some((Instant::now() + stable_after, on_stable));
         loop {
+            if self.grab == Grab::Waiting {
+                self.try_grab()?;
+            }
             let timeout = match &stable {
                 // The extra millisecond makes up for the timeout being rounded down.
                 Some((at, _)) => {
@@ -259,26 +285,39 @@ impl<K: Keyboard, V: VirtualKeyboard> Forwarder<K, V> {
                 }
                 None => PollTimeout::NONE,
             };
-            let mut waiting = [self.keyboard.as_fd(), self.virtual_keyboard.as_fd(), stop]
-                .map(|fd| PollFd::new(fd, PollFlags::POLLIN));
+            let mut waiting = [
+                self.keyboard.as_fd(),
+                self.virtual_keyboard.as_fd(),
+                self.sleep.as_fd(),
+                stop,
+            ]
+            .map(|fd| PollFd::new(fd, PollFlags::POLLIN));
             match poll(&mut waiting, timeout) {
                 Ok(_) => {}
                 Err(Errno::EINTR) => continue,
                 Err(error) => return Err(error).context("can't wait for key events"),
             }
             // An error on a device also counts, so that reading it reports the error.
-            let [keys, leds, stopping] = waiting.map(|fd| fd.any().unwrap_or(true));
+            let [keys, leds, sleep, stopping] = waiting.map(|fd| fd.any().unwrap_or(true));
             if stopping {
                 return Ok(());
             }
             if let Some((_, on_stable)) = stable.take_if(|(at, _)| Instant::now() >= *at) {
                 on_stable();
             }
-            if keys {
+            if keys && self.grab == Grab::Held {
                 self.forward_keys(Instant::now())?;
+            } else if keys {
+                // The desktop got these events too, so they aren't passed on.
+                self.keyboard.read().context("can't read the keyboard")?;
             }
             if leds {
                 self.read_leds()?;
+            }
+            if sleep {
+                for news in self.sleep.take() {
+                    self.follow_sleep(news)?;
+                }
             }
         }
     }
@@ -304,10 +343,74 @@ impl<K: Keyboard, V: VirtualKeyboard> Forwarder<K, V> {
                 _ => forwarded.push(event),
             }
         }
-        if !forwarded.is_empty() {
-            self.virtual_keyboard
-                .write(&forwarded)
-                .context("can't write to the virtual keyboard")?;
+        self.write(&forwarded)
+    }
+
+    /// Writes `events` to the virtual keyboard, and keeps track of which keys are down on it.
+    fn write(&mut self, events: &[InputEvent]) -> anyhow::Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        self.virtual_keyboard
+            .write(events)
+            .context("can't write to the virtual keyboard")?;
+        for event in events {
+            match event.destructure() {
+                EventSummary::Key(_, key, 0) => {
+                    self.pressed.remove(&key);
+                }
+                EventSummary::Key(_, key, _) => {
+                    self.pressed.insert(key);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn follow_sleep(&mut self, news: News) -> anyhow::Result<()> {
+        match (news, self.grab) {
+            (News::Sleep(lock), grab) => {
+                if grab == Grab::Held {
+                    self.release()?;
+                }
+                self.grab = Grab::Released;
+                // The system can sleep now that the keyboard is released.
+                drop(lock);
+            }
+            (News::Wake, Grab::Released) => self.grab = Grab::Waiting,
+            (News::Wake, Grab::Held | Grab::Waiting) => {}
+        }
+        Ok(())
+    }
+
+    /// Gives the keyboard back to the desktop. The keys that are down come up on the virtual
+    /// keyboard first, because the daemon won't see the user let go of them.
+    fn release(&mut self) -> anyhow::Result<()> {
+        let mut events: Vec<InputEvent> =
+            self.pressed.iter().map(|&key| key_event(key, 0)).collect();
+        if !events.is_empty() {
+            events.push(sync_report());
+        }
+        self.write(&events)?;
+        self.interpreter.reset();
+        self.keyboard
+            .release()
+            .context("can't release the keyboard")?;
+        log::info!("released the keyboard, because the system is about to sleep");
+        Ok(())
+    }
+
+    /// Grabs the keyboard if no key is down. If one is, its release wakes the main loop, which
+    /// tries again.
+    fn try_grab(&mut self) -> anyhow::Result<()> {
+        let grabbed = self
+            .keyboard
+            .grab_if_idle()
+            .context("can't grab the keyboard")?;
+        if grabbed {
+            self.grab = Grab::Held;
+            log::info!("grabbed the keyboard");
         }
         Ok(())
     }
@@ -343,9 +446,21 @@ impl<K: Keyboard, V: VirtualKeyboard> Forwarder<K, V> {
 }
 
 fn tap(key: KeyCode) -> [InputEvent; 4] {
-    let key_event = |value| InputEvent::new(EventType::KEY.0, key.code(), value);
-    let report = InputEvent::new(EventType::SYNCHRONIZATION.0, 0, 0);
-    [key_event(1), report, key_event(0), report]
+    [
+        key_event(key, 1),
+        sync_report(),
+        key_event(key, 0),
+        sync_report(),
+    ]
+}
+
+fn key_event(key: KeyCode, value: i32) -> InputEvent {
+    InputEvent::new(EventType::KEY.0, key.code(), value)
+}
+
+/// The event that ends a group of events, which the desktop then acts on.
+fn sync_report() -> InputEvent {
+    InputEvent::new(EventType::SYNCHRONIZATION.0, 0, 0)
 }
 
 #[cfg(test)]
@@ -373,6 +488,8 @@ mod tests {
         to_read: Mutex<VecDeque<InputEvent>>,
         written: Mutex<Vec<InputEvent>>,
         gone: AtomicBool,
+        released: AtomicBool,
+        down: Mutex<BTreeSet<KeyCode>>,
     }
 
     impl FakeDevice {
@@ -385,6 +502,8 @@ mod tests {
                 to_read: Mutex::default(),
                 written: Mutex::default(),
                 gone: AtomicBool::new(false),
+                released: AtomicBool::new(true),
+                down: Mutex::default(),
             };
             FakeDevice {
                 shared: Arc::new(shared),
@@ -392,7 +511,17 @@ mod tests {
         }
 
         fn push(&self, events: impl IntoIterator<Item = InputEvent>) {
-            self.shared.to_read.lock().unwrap().extend(events);
+            for event in events {
+                if let EventSummary::Key(_, key, value) = event.destructure() {
+                    let mut down = self.shared.down.lock().unwrap();
+                    if value == 0 {
+                        down.remove(&key);
+                    } else {
+                        down.insert(key);
+                    }
+                }
+                self.shared.to_read.lock().unwrap().push_back(event);
+            }
             (&self.shared.wake).write_all(b"x").unwrap();
         }
 
@@ -400,6 +529,14 @@ mod tests {
         fn unplug(&self) {
             self.shared.gone.store(true, Ordering::Relaxed);
             (&self.shared.wake).write_all(b"x").unwrap();
+        }
+
+        fn is_released(&self) -> bool {
+            self.shared.released.load(Ordering::Relaxed)
+        }
+
+        fn wait_until_read(&self) {
+            wait_for(|| self.shared.to_read.lock().unwrap().is_empty());
         }
 
         /// The key events that were written, each as the key's name and the event's value.
@@ -441,6 +578,19 @@ mod tests {
     impl Keyboard for FakeDevice {
         fn read(&mut self) -> std::io::Result<Vec<InputEvent>> {
             self.take_events()
+        }
+
+        fn release(&mut self) -> std::io::Result<()> {
+            self.shared.released.store(true, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn grab_if_idle(&mut self) -> std::io::Result<bool> {
+            let idle = self.shared.down.lock().unwrap().is_empty();
+            if idle {
+                self.shared.released.store(false, Ordering::Relaxed);
+            }
+            Ok(idle)
         }
     }
 
@@ -485,6 +635,7 @@ mod tests {
         leds: FakeLeds,
         desktop: Arc<FakeDesktop>,
         stable: Arc<AtomicBool>,
+        sleep: sleep::Reporter,
         stop: UnixStream,
         main_loop: Option<JoinHandle<anyhow::Result<()>>>,
         _directory: tempfile::TempDir,
@@ -496,18 +647,28 @@ mod tests {
         }
 
         fn with(config: &Config, stable_after: Duration) -> Self {
+            let fixture = Fixture::start(FakeDevice::new(), config, stable_after);
+            wait_for(|| !fixture.keyboard.is_released());
+            fixture
+        }
+
+        fn start(keyboard: FakeDevice, config: &Config, stable_after: Duration) -> Self {
             let directory = tempfile::tempdir().unwrap();
             let leds = FakeLeds::default();
             let state_file = directory.path().join("state.json");
             let lights = crate::testing::lights(config, leds.clone(), &state_file, Instant::now());
             let lights = lights::spawn(lights).unwrap();
-            let (keyboard, virtual_keyboard) = (FakeDevice::new(), FakeDevice::new());
+            let virtual_keyboard = FakeDevice::new();
             let desktop = Arc::new(FakeDesktop::default());
             let stable = Arc::new(AtomicBool::new(false));
             let (stop, stopped) = UnixStream::pair().unwrap();
+            let (sleep, watch) = sleep::channel().unwrap();
             let mut forwarder = Forwarder {
                 keyboard: keyboard.clone(),
+                grab: Grab::Waiting,
                 virtual_keyboard: virtual_keyboard.clone(),
+                pressed: BTreeSet::new(),
+                sleep: watch,
                 interpreter: Interpreter::new(config.mod_key.0, config.palette.colors),
                 lights,
                 desktop: desktop.clone(),
@@ -528,6 +689,7 @@ mod tests {
                 leds,
                 desktop,
                 stable,
+                sleep,
                 stop,
                 main_loop: Some(main_loop),
                 _directory: directory,
@@ -545,6 +707,22 @@ mod tests {
 
         fn wait_for_colors(&self, expected: [&str; 4]) {
             wait_for(|| self.leds.colors() == expected);
+        }
+
+        /// Says that the system is about to sleep, and waits until the main loop lets it.
+        fn fall_asleep(&self) {
+            let (lock, mut unlocked) = UnixStream::pair().unwrap();
+            unlocked
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let lock = OwnedFd::from(lock).into();
+            self.sleep.send(News::Sleep(Some(lock)));
+            assert_eq!(unlocked.read(&mut [0]).unwrap(), 0, "the lock is dropped");
+            assert!(self.keyboard.is_released(), "released before the lock is");
+        }
+
+        fn wake_up(&self) {
+            self.sleep.send(News::Wake);
         }
 
         fn finish(&mut self) -> anyhow::Result<()> {
@@ -641,6 +819,125 @@ mod tests {
         // Keys still work afterwards.
         fixture.keyboard.push(typed(&[K::KEY_A]));
         fixture.wait_for_keys(&[("KEY_A", 1), ("KEY_A", 0)]);
+    }
+
+    #[test]
+    fn a_key_that_is_down_when_the_daemon_starts_puts_off_the_grab() {
+        let keyboard = FakeDevice::new();
+        keyboard.push(key(K::KEY_ENTER, 1));
+        let fixture = Fixture::start(keyboard, &Config::default(), Duration::from_secs(3600));
+        fixture.keyboard.wait_until_read();
+        thread::sleep(Duration::from_millis(50));
+        assert!(fixture.keyboard.is_released());
+        fixture.keyboard.push(key(K::KEY_ENTER, 0));
+        wait_for(|| !fixture.keyboard.is_released());
+        fixture.keyboard.push(typed(&[K::KEY_B]));
+        fixture.wait_for_keys(&[("KEY_B", 1), ("KEY_B", 0)]);
+    }
+
+    #[test]
+    fn the_keyboard_is_released_while_the_system_sleeps() {
+        let fixture = Fixture::new();
+        fixture.fall_asleep();
+        // The desktop gets this key from the keyboard itself.
+        fixture.keyboard.push(typed(&[K::KEY_A]));
+        fixture.keyboard.wait_until_read();
+        fixture.wake_up();
+        wait_for(|| !fixture.keyboard.is_released());
+        fixture.keyboard.push(typed(&[K::KEY_B]));
+        fixture.wait_for_keys(&[("KEY_B", 1), ("KEY_B", 0)]);
+    }
+
+    #[test]
+    fn keys_that_are_down_when_the_keyboard_is_released_come_up_on_the_virtual_keyboard() {
+        let fixture = Fixture::new();
+        fixture.keyboard.push(key(K::KEY_LEFTCTRL, 1));
+        fixture.keyboard.push(key(K::KEY_A, 1));
+        fixture.keyboard.push(key(K::KEY_A, 2));
+        fixture.keyboard.push(typed(&[K::KEY_B]));
+        let before = [
+            ("KEY_LEFTCTRL", 1),
+            ("KEY_A", 1),
+            ("KEY_A", 2),
+            ("KEY_B", 1),
+            ("KEY_B", 0),
+        ];
+        fixture.wait_for_keys(&before);
+        fixture.fall_asleep();
+        let after = [&before[..], &[("KEY_LEFTCTRL", 0), ("KEY_A", 0)]].concat();
+        fixture.wait_for_keys(&after);
+        let last = *fixture
+            .virtual_keyboard
+            .shared
+            .written
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap();
+        assert_eq!(last.event_type(), EventType::SYNCHRONIZATION);
+        // Letting go of them later doesn't bring them up a second time.
+        fixture.keyboard.push(key(K::KEY_A, 0));
+        fixture.keyboard.push(key(K::KEY_LEFTCTRL, 0));
+        fixture.keyboard.wait_until_read();
+        fixture.wait_for_keys(&after);
+    }
+
+    #[test]
+    fn a_key_that_is_down_when_the_system_wakes_up_puts_off_the_grab() {
+        let fixture = Fixture::new();
+        fixture.fall_asleep();
+        fixture.keyboard.push(key(K::KEY_A, 1));
+        fixture.wake_up();
+        fixture.keyboard.push(key(K::KEY_A, 2));
+        fixture.keyboard.wait_until_read();
+        thread::sleep(Duration::from_millis(50));
+        assert!(fixture.keyboard.is_released());
+        fixture.keyboard.push(key(K::KEY_A, 0));
+        wait_for(|| !fixture.keyboard.is_released());
+        fixture.keyboard.push(typed(&[K::KEY_B]));
+        fixture.wait_for_keys(&[("KEY_B", 1), ("KEY_B", 0)]);
+    }
+
+    #[test]
+    fn the_system_can_sleep_again_before_the_keyboard_is_grabbed() {
+        let fixture = Fixture::new();
+        fixture.fall_asleep();
+        fixture.keyboard.push(key(K::KEY_A, 1));
+        fixture.wake_up();
+        fixture.fall_asleep();
+        fixture.keyboard.push(key(K::KEY_A, 0));
+        fixture.keyboard.wait_until_read();
+        thread::sleep(Duration::from_millis(50));
+        assert!(fixture.keyboard.is_released());
+        fixture.wake_up();
+        wait_for(|| !fixture.keyboard.is_released());
+    }
+
+    #[test]
+    fn menu_being_down_is_forgotten_when_the_keyboard_is_released() {
+        let fixture = Fixture::new();
+        fixture.keyboard.push(key(K::KEY_COMPOSE, 1));
+        fixture.keyboard.push(key(K::KEY_Q, 1));
+        fixture.keyboard.wait_until_read();
+        fixture.fall_asleep();
+        fixture.keyboard.push(key(K::KEY_Q, 0));
+        fixture.keyboard.push(key(K::KEY_COMPOSE, 0));
+        fixture.keyboard.wait_until_read();
+        fixture.wake_up();
+        wait_for(|| !fixture.keyboard.is_released());
+        fixture.keyboard.push(typed(&[K::KEY_Q]));
+        fixture.wait_for_keys(&[("KEY_Q", 1), ("KEY_Q", 0)]);
+    }
+
+    #[test]
+    fn waking_up_changes_nothing_while_the_keyboard_is_grabbed() {
+        let fixture = Fixture::new();
+        fixture.keyboard.push(key(K::KEY_A, 1));
+        fixture.wait_for_keys(&[("KEY_A", 1)]);
+        fixture.wake_up();
+        fixture.keyboard.push(key(K::KEY_A, 0));
+        fixture.wait_for_keys(&[("KEY_A", 1), ("KEY_A", 0)]);
+        assert!(!fixture.keyboard.is_released());
     }
 
     #[test]

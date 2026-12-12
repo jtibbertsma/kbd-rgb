@@ -12,8 +12,16 @@ use input_linux::{EventKind, InputId, UInputHandle};
 /// A keyboard whose events the daemon reads. Polling its file descriptor says when there are
 /// events to read.
 pub(crate) trait Keyboard: AsFd {
-    /// Reads the events that have arrived. It fails when the keyboard has gone away.
+    /// Reads the events that have arrived. It fails when the keyboard has gone away. While the
+    /// keyboard is released, the desktop gets the same events.
     fn read(&mut self) -> io::Result<Vec<InputEvent>>;
+
+    /// Gives the keyboard back to the desktop.
+    fn release(&mut self) -> io::Result<()>;
+
+    /// Grabs the keyboard if none of its keys is down, and returns whether it did. A key that went
+    /// down before the grab would get stuck, because the desktop would never see it come up.
+    fn grab_if_idle(&mut self) -> io::Result<bool>;
 }
 
 /// The keyboard that the desktop sees in place of the grabbed one.
@@ -24,35 +32,60 @@ pub(crate) trait VirtualKeyboard: AsFd {
     fn read(&mut self) -> io::Result<Vec<InputEvent>>;
 }
 
-/// A keyboard that only the daemon gets events from. Dropping it gives the keyboard back.
+/// The keyboard that the user types on. It starts out released, and only the daemon gets events
+/// from it while it is grabbed. Dropping it gives the keyboard back.
 #[derive(Debug)]
-pub(crate) struct Grabbed {
+pub(crate) struct RealKeyboard {
     device: evdev::Device,
 }
 
-impl Grabbed {
-    pub(crate) fn grab(mut device: evdev::Device) -> io::Result<Self> {
-        device.grab()?;
-        Ok(Grabbed { device })
+impl RealKeyboard {
+    pub(crate) fn new(device: evdev::Device) -> Self {
+        RealKeyboard { device }
+    }
+
+    /// Whether none of the keys is down. The kernel also throws away the key events that the
+    /// daemon hasn't read yet when it answers this.
+    fn is_idle(&self) -> io::Result<bool> {
+        Ok(self.device.get_key_state()?.iter().next().is_none())
     }
 }
 
-impl Drop for Grabbed {
+impl Drop for RealKeyboard {
     fn drop(&mut self) {
-        // This fails when the keyboard has gone away, and then there is nothing to give back.
+        // This fails when the keyboard is released or has gone away, and then there is nothing to
+        // give back.
         let _ = self.device.ungrab();
     }
 }
 
-impl AsFd for Grabbed {
+impl AsFd for RealKeyboard {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.device.as_fd()
     }
 }
 
-impl Keyboard for Grabbed {
+impl Keyboard for RealKeyboard {
     fn read(&mut self) -> io::Result<Vec<InputEvent>> {
         Ok(self.device.fetch_events()?.collect())
+    }
+
+    fn release(&mut self) -> io::Result<()> {
+        self.device.ungrab()
+    }
+
+    fn grab_if_idle(&mut self) -> io::Result<bool> {
+        if !self.is_idle()? {
+            return Ok(false);
+        }
+        self.device.grab()?;
+        // A key may have gone down just before the grab. This also throws away the events that the
+        // desktop already got, so that they aren't passed on a second time.
+        if self.is_idle()? {
+            return Ok(true);
+        }
+        self.device.ungrab()?;
+        Ok(false)
     }
 }
 

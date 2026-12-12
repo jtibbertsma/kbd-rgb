@@ -89,6 +89,14 @@ impl Interpreter {
         }
     }
 
+    /// Forgets every key that is down, as if each had never been pressed. The main loop does this
+    /// when it releases the keyboard, because it won't see those keys come up.
+    pub(crate) fn reset(&mut self) {
+        self.hold = None;
+        self.swallowed.clear();
+        self.shifts.clear();
+    }
+
     pub(crate) fn interpret(
         &mut self,
         key: KeyCode,
@@ -485,6 +493,15 @@ mod tests {
     fn a_key_that_was_down_before_menu_is_released_as_usual() {
         let instructions = Keys::new().press("X+ M+ X- M-");
         assert_eq!(instructions, ["forward", "forward", "tap KEY_COMPOSE"]);
+    }
+
+    #[test]
+    fn a_reset_forgets_every_key_that_is_down() {
+        let mut keys = Keys::new();
+        keys.press("LEFTSHIFT+ M+ Q+ 1 3");
+        keys.interpreter.reset();
+        assert_eq!(keys.press("Q"), ["forward", "forward"]);
+        assert_eq!(keys.press("M+ BACKSPACE"), ["undo"], "Shift is up");
     }
 
     // Colors
