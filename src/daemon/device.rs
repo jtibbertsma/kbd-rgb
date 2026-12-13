@@ -35,13 +35,13 @@ pub(crate) trait VirtualKeyboard: AsFd {
 /// The keyboard that the user types on. It starts out released, and only the daemon gets events
 /// from it while it is grabbed. Dropping it gives the keyboard back.
 #[derive(Debug)]
-pub(crate) struct RealKeyboard {
+pub(crate) struct EvdevKeyboard {
     device: evdev::Device,
 }
 
-impl RealKeyboard {
+impl EvdevKeyboard {
     pub(crate) fn new(device: evdev::Device) -> Self {
-        RealKeyboard { device }
+        EvdevKeyboard { device }
     }
 
     /// Whether none of the keys is down. The kernel also throws away the key events that the
@@ -51,7 +51,7 @@ impl RealKeyboard {
     }
 }
 
-impl Drop for RealKeyboard {
+impl Drop for EvdevKeyboard {
     fn drop(&mut self) {
         // This fails when the keyboard is released or has gone away, and then there is nothing to
         // give back.
@@ -59,13 +59,13 @@ impl Drop for RealKeyboard {
     }
 }
 
-impl AsFd for RealKeyboard {
+impl AsFd for EvdevKeyboard {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.device.as_fd()
     }
 }
 
-impl Keyboard for RealKeyboard {
+impl Keyboard for EvdevKeyboard {
     fn read(&mut self) -> io::Result<Vec<InputEvent>> {
         Ok(self.device.fetch_events()?.collect())
     }

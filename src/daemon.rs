@@ -50,7 +50,7 @@ use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 
 use self::config::{Config, Palette, System};
 use self::desktop::{Desktop, Session};
-use self::device::{Features, Keyboard, RealKeyboard, Uinput, VirtualKeyboard};
+use self::device::{EvdevKeyboard, Features, Keyboard, Uinput, VirtualKeyboard};
 use self::dialog::DialogHandle;
 use self::interpreter::{Instruction, Interpreter, Press};
 use self::lights::output::Output;
@@ -197,7 +197,7 @@ fn run(config: &Config, keyboard_path: &Path, desktop: &Arc<dyn Desktop>) -> any
         .context("can't start the sleep thread")?;
 
     let mut forwarder = Forwarder {
-        keyboard: RealKeyboard::new(device),
+        keyboard: EvdevKeyboard::new(device),
         grab: Grab::Waiting,
         virtual_keyboard,
         pressed: BTreeSet::new(),
