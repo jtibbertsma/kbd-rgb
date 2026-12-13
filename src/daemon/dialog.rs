@@ -87,12 +87,12 @@ fn ask(
     }
 }
 
-/// The text above the dialog's entry box: the palette, one color per line. zenity shows this text
-/// in a proportional font, so it can't be split into columns.
+/// The text above the dialog's text entry, which lists one palette color per line. The columns are
+/// separated by tabs, because zenity uses a proportional font.
 fn palette_text(palette: &Palette) -> String {
     let lines = palette.colors.iter().zip(&palette.names).enumerate();
     let lines: Vec<String> = lines
-        .map(|(number, (color, name))| format!("{number}   {color}   {name}"))
+        .map(|(number, (color, name))| format!("{number}\t{color}\t{name}"))
         .collect();
     lines.join("\n")
 }
@@ -225,8 +225,8 @@ mod tests {
         fixture.desktop.answer(Answer::Cancelled);
         fixture.ask(Right);
         let prompt = &fixture.desktop.prompts()[0];
-        assert!(prompt.starts_with("Color or effect for the right zone:\n\n0   FFFFFF   white\n"));
-        assert!(prompt.ends_with("\n9   FF00AA   pink"));
+        assert!(prompt.starts_with("Color or effect for the right zone:\n\n0\tFFFFFF\twhite\n"));
+        assert!(prompt.ends_with("\n9\tFF00AA\tpink"));
         // Outside a UTF-8 locale, zenity rejects text that isn't ASCII.
         assert!(prompt.is_ascii());
     }
