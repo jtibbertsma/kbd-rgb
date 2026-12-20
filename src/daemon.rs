@@ -52,6 +52,7 @@ use self::desktop::{Desktop, Session};
 use self::device::{EvdevKeyboard, Features, Keyboard, Uinput, VirtualKeyboard};
 use self::dialog::DialogHandle;
 use self::interpreter::{Instruction, Interpreter, Press};
+use self::lights::clock::Clock;
 use self::lights::output::Output;
 use self::lights::state::State;
 use self::lights::store::Store;
@@ -151,18 +152,24 @@ fn run(config: &Config, keyboard_path: &Path, desktop: &Arc<dyn Desktop>) -> any
 
     let store = Store::new(&system.state_file);
     let default_color = config.palette.colors[0];
-    let scene = store.load(default_color);
+    let saved = store.load(default_color);
+    let boot = clock_zero();
+    let clock = Clock::new(saved.paused, now.saturating_duration_since(boot));
     let mut state = State::new(
-        scene,
-        clock_zero(),
+        saved.scene,
+        saved.offsets,
+        boot,
         default_color,
         config.undo_depth,
         config.caps.clone(),
         config.effects(),
     );
-    state.set_caps_lock(device::caps_lock_on(&system.caps_glob), now);
+    state.set_caps_lock(
+        device::caps_lock_on(&system.caps_glob),
+        clock.effect_time(now),
+    );
     let output = Output::new(leds.clone(), config.frame, config.visible_step);
-    let lights = lights::spawn(Lights::new(state, output, store, now))
+    let lights = lights::spawn(Lights::new(state, output, store, clock, now))
         .context("can't start the lights thread")?;
 
     let socket = Socket::bind(&system.socket, &leds.color_file(Zone::Left))

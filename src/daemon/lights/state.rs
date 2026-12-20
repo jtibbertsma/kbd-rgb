@@ -1,9 +1,10 @@
 //! Stores the setting of each zone, and computes the zone's color at a given time.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
-use super::fade::{Transition, caps_color, effect_color};
+use super::fade::{SyncFade, Transition, caps_color, effect_color, steps};
 use super::history::History;
 use crate::action::{Action, Change};
 use crate::color::Color;
@@ -14,6 +15,10 @@ use crate::zone::{PerZone, Target, Zone};
 /// The setting of each zone. Transitions and timed effects aren't part of a scene, so they are
 /// never saved.
 pub(crate) type Scene = PerZone<Setting>;
+
+/// The offset of each period, measured in fades. It is added to the position of every effect that
+/// has the period, so effects with the same period are always synchronized. A missing offset is 0.
+pub(crate) type Offsets = BTreeMap<Period, f64>;
 
 /// A transition or timed effect that temporarily overrides a zone's setting.
 #[derive(Debug, Clone, PartialEq)]
@@ -40,17 +45,28 @@ pub(crate) struct Changed {
     pub(crate) scene: bool,
 }
 
+/// A zone before a change to the state. `State::keep_positions` compares it with the changed zone.
+#[derive(Debug)]
+struct Before {
+    setting: Setting,
+    /// The position of the zone's effect, or `None` if it doesn't have one.
+    position: Option<f64>,
+    color: Color,
+}
+
 /// The state that determines the keyboard's colors: the scene, the overlays, caps lock, and the
-/// undo history. The caller passes the current time to every method that depends on it.
+/// undo history. The caller passes the current effect time to every method that depends on it.
 #[derive(Debug)]
 pub(crate) struct State {
     caps_settings: CapsLock,
     effects: Effects,
     default_color: Color,
-    /// The time that every effect is measured from, so that matching effects stay synchronized.
+    /// The boot time. The positions of the effects are counted from it.
     epoch: Instant,
+    offsets: Offsets,
     scene: Scene,
     overlays: PerZone<Option<Overlay>>,
+    sync_fades: PerZone<Option<SyncFade>>,
     /// When caps lock was turned on, or `None` if it's off.
     caps_since: Option<Instant>,
     history: History,
@@ -59,6 +75,7 @@ pub(crate) struct State {
 impl State {
     pub(crate) fn new(
         scene: Scene,
+        offsets: Offsets,
         epoch: Instant,
         default_color: Color,
         undo_depth: NonZeroUsize,
@@ -70,8 +87,10 @@ impl State {
             effects,
             default_color,
             epoch,
+            offsets,
             scene,
             overlays: PerZone::from_fn(|_| None),
+            sync_fades: PerZone::from_fn(|_| None),
             caps_since: None,
             history: History::new(undo_depth),
         }
@@ -81,6 +100,17 @@ impl State {
 
     pub(crate) fn scene(&self) -> &Scene {
         &self.scene
+    }
+
+    /// The offsets of the periods in the scene.
+    pub(crate) fn scene_offsets(&self) -> Offsets {
+        let mut offsets = self.offsets.clone();
+        offsets.retain(|period, _| {
+            self.scene.iter().any(
+                |(_, setting)| matches!(setting, Setting::Effect(effect) if effect.period == *period),
+            )
+        });
+        offsets
     }
 
     pub(crate) fn color_at(&self, zone: Zone, now: Instant) -> Color {
@@ -97,25 +127,31 @@ impl State {
         match &self.overlays[zone] {
             Some(Overlay::Transition(transition)) => transition.color_at(now),
             Some(Overlay::Timed { effect, .. }) => self.effect_color(effect, zone, now),
-            None => self.scene_color_at(zone, now),
+            None => match &self.scene[zone] {
+                Setting::Color(color) => *color,
+                Setting::Effect(effect) => self.effect_color(effect, zone, now),
+            },
         }
     }
 
-    /// The color of `zone`'s setting at `now`, ignoring overlays and caps lock.
-    pub(crate) fn scene_color_at(&self, zone: Zone, now: Instant) -> Color {
-        match &self.scene[zone] {
-            Setting::Color(color) => *color,
-            Setting::Effect(effect) => self.effect_color(effect, zone, now),
-        }
-    }
-
+    /// The color of `zone`, including its sync fade. `effect` must be the zone's current effect.
     fn effect_color(&self, effect: &Effect, zone: Zone, at: Instant) -> Color {
-        effect_color(
-            effect,
-            zone,
-            at.saturating_duration_since(self.epoch),
-            &self.effects,
-        )
+        let position = self.position(effect.period, at);
+        let color = effect_color(effect, zone, position, &self.effects);
+        match &self.sync_fades[zone] {
+            Some(fade) => fade.color_at(color, at),
+            None => color,
+        }
+    }
+
+    /// The position of every effect that has `period`, measured in fades.
+    fn position(&self, period: Period, at: Instant) -> f64 {
+        let offset = self.offsets.get(&period).copied().unwrap_or_default();
+        self.steps_since_epoch(period, at) + offset
+    }
+
+    fn steps_since_epoch(&self, period: Period, at: Instant) -> f64 {
+        steps(at.saturating_duration_since(self.epoch), period.get())
     }
 
     /// The zones that are fading because of a transition, an effect, or caps lock.
@@ -178,6 +214,7 @@ impl State {
         if new_step {
             self.history.remember(&self.scene);
         }
+        let before = self.before(now);
         let mut changed = Changed::default();
         for action in actions {
             for zone in action.target.zones() {
@@ -187,7 +224,71 @@ impl State {
                 }
             }
         }
+        self.keep_positions(&before, now);
         changed
+    }
+
+    fn before(&self, now: Instant) -> PerZone<Before> {
+        PerZone::from_fn(|zone| {
+            let setting = self.setting(zone);
+            let position = match &setting {
+                Setting::Effect(effect) => Some(self.position(effect.period, now)),
+                Setting::Color(_) => None,
+            };
+            Before {
+                setting,
+                position,
+                color: self.color_below_caps(zone, now),
+            }
+        })
+    }
+
+    /// Prevents color jumps in the zones whose effect has a new period but the same pattern. This
+    /// must be called after every change that can start an effect or change its period.
+    ///
+    /// If no other effect has the new period, this sets the period's offset so that the effect
+    /// continues from its position. Otherwise, the zone has to synchronize with the other effect, so
+    /// this starts a sync fade if the zone's color would jump.
+    fn keep_positions(&mut self, before: &PerZone<Before>, now: Instant) {
+        // Each zone whose period changed, its new period, and its old position.
+        let mut moved = Vec::new();
+        // The periods whose offset must stay the same.
+        let mut fixed = BTreeSet::new();
+        for (zone, before) in before.iter() {
+            let setting = self.setting(zone);
+            if let (Setting::Effect(old), Setting::Effect(new), Some(position)) =
+                (&before.setting, &setting, before.position)
+                && old.pattern == new.pattern
+                && old.period != new.period
+            {
+                moved.push((zone, new.period, position));
+            } else {
+                if setting != before.setting {
+                    self.sync_fades[zone] = None;
+                }
+                if let Setting::Effect(effect) = &setting {
+                    fixed.insert(effect.period);
+                }
+            }
+            // A timed effect hides the zone's effect in the scene.
+            if let (Some(Overlay::Timed { .. }), Setting::Effect(hidden)) =
+                (&self.overlays[zone], &self.scene[zone])
+            {
+                fixed.insert(hidden.period);
+            }
+        }
+        for &(_, period, position) in &moved {
+            if fixed.insert(period) {
+                let offset = position - self.steps_since_epoch(period, now);
+                self.offsets.insert(period, offset);
+            }
+        }
+        for (zone, ..) in moved {
+            let from = before[zone].color;
+            if self.color_below_caps(zone, now) != from {
+                self.sync_fades[zone] = Some(SyncFade { from, start: now });
+            }
+        }
     }
 
     /// Applies `change` to `zone`. Returns true if the scene changed.
@@ -237,12 +338,14 @@ impl State {
         target: Target,
         speed: SpeedChange,
         new_step: bool,
+        now: Instant,
     ) -> Changed {
         // Save the scene even if no zone has an effect, because the next change in the same hold of
         // the mod key doesn't start an undo step.
         if new_step {
             self.history.remember(&self.scene);
         }
+        let before = self.before(now);
         let mut changed = Changed::default();
         for zone in target.zones() {
             let effect = match (&mut self.overlays[zone], &mut self.scene[zone]) {
@@ -256,6 +359,7 @@ impl State {
             effect.period = effect.period.changed_by(speed);
             changed.zones.push(zone);
         }
+        self.keep_positions(&before, now);
         changed
     }
 
@@ -282,6 +386,7 @@ impl State {
                 self.scene[zone] = Setting::Color(self.effect_color(effect, zone, *until));
             }
             self.overlays[zone] = None;
+            self.sync_fades[zone] = None;
             ended.push(zone);
         }
         Changed {
@@ -305,21 +410,23 @@ impl State {
 
     /// Restores the scene from before the last undo step. If there is nothing left to undo, every
     /// zone is set to the default color.
-    pub(crate) fn undo(&mut self) -> Changed {
+    pub(crate) fn undo(&mut self, now: Instant) -> Changed {
         let oldest = Scene::filled(&Setting::Color(self.default_color));
         let scene = self.history.undo(&self.scene, oldest);
-        self.restore(scene)
+        self.restore(scene, now)
     }
 
     /// Restores the scene that was last undone. Returns `None` if there is nothing to redo.
-    pub(crate) fn redo(&mut self) -> Option<Changed> {
+    pub(crate) fn redo(&mut self, now: Instant) -> Option<Changed> {
         let scene = self.history.redo(&self.scene)?;
-        Some(self.restore(scene))
+        Some(self.restore(scene, now))
     }
 
-    fn restore(&mut self, scene: Scene) -> Changed {
+    fn restore(&mut self, scene: Scene, now: Instant) -> Changed {
+        let before = self.before(now);
         self.scene = scene;
         self.overlays = PerZone::from_fn(|_| None);
+        self.keep_positions(&before, now);
         Changed {
             zones: Zone::ALL.to_vec(),
             scene: true,
@@ -452,7 +559,7 @@ mod tests {
         rig.kbdrgb("zones FF0000,0000FF FF0000 rainbow,0.5 pulse,00FF00,2");
         let changed = rig
             .state
-            .change_speed(Target::All, SpeedChange::Slower, true);
+            .change_speed(Target::All, SpeedChange::Slower, true, rig.now);
         assert_eq!(changed.zones, [Left, Right, Extra]);
         assert!(changed.scene);
         assert_eq!(
@@ -465,10 +572,10 @@ mod tests {
             ]
         );
         rig.state
-            .change_speed(Left.into(), SpeedChange::Faster, false);
+            .change_speed(Left.into(), SpeedChange::Faster, false, rig.now);
         assert_eq!(rig.setting(Left), "FF0000 0000FF 1");
         assert_eq!(rig.setting(Right), "rainbow 0.625");
-        rig.state.undo();
+        rig.state.undo(rig.now);
         assert_eq!(rig.setting(Left), "FF0000 0000FF 1");
         assert_eq!(rig.setting(Right), "rainbow 0.5");
     }
@@ -480,7 +587,7 @@ mod tests {
         rig.kbdrgb("pulse -z left -t 1 -d 10 00FF00");
         let changed = rig
             .state
-            .change_speed(Left.into(), SpeedChange::Faster, true);
+            .change_speed(Left.into(), SpeedChange::Faster, true, rig.now);
         assert_eq!(changed.zones, [Left]);
         assert!(!changed.scene);
         assert_eq!(rig.setting(Left), "pulse 00FF00 0.8");
@@ -488,7 +595,7 @@ mod tests {
             rig.state.time_left(Left, rig.now),
             Some(Duration::from_secs(10))
         );
-        rig.state.undo();
+        rig.state.undo(rig.now);
         assert_eq!(rig.setting(Left), "FFFFFF");
     }
 
@@ -498,12 +605,191 @@ mod tests {
         rig.kbdrgb("color FF0000");
         let changed = rig
             .state
-            .change_speed(Target::All, SpeedChange::Faster, true);
+            .change_speed(Target::All, SpeedChange::Faster, true, rig.now);
         assert_eq!(changed, Changed::default());
         let actions = crate::testing::actions("color 0000FF");
         rig.state.run(&actions, false, rig.now);
-        rig.state.undo();
+        rig.state.undo(rig.now);
         assert_eq!(rig.settings(), ["FF0000"; 4]);
+    }
+
+    /// Changes the speed of the effects in `target` as one undo step.
+    fn change_speed(rig: &mut Rig, target: impl Into<Target>, speed: SpeedChange) {
+        rig.state.change_speed(target.into(), speed, true, rig.now);
+    }
+
+    #[rstest]
+    #[case("cycle -t 3 F00 0F0:ease-in 00F")]
+    #[case("rainbow -t 10")]
+    #[case("pulse -t 2 0FA")]
+    #[case("pulse -t 2 -d 500 0FA")]
+    #[case::near_the_minimum("rainbow -t 0.11")]
+    #[case::near_the_maximum("rainbow -t 59")]
+    fn a_speed_change_continues_from_the_current_colors(#[case] command: &str) {
+        let mut rig = Rig::new();
+        rig.kbdrgb(command);
+        for speed in [SpeedChange::Faster, SpeedChange::Slower] {
+            for _ in 0..5 {
+                rig.wait(7.77);
+                let before = rig.colors();
+                change_speed(&mut rig, Target::All, speed);
+                assert_eq!(rig.colors(), before);
+                assert!(rig.state.sync_fades.iter().all(|(_, fade)| fade.is_none()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_zone_that_gets_the_period_of_another_zone_fades_until_they_are_synchronized() {
+        let mut rig = Rig::new();
+        rig.kbdrgb("cycle -t 5 F00 00F");
+        rig.wait(1.0);
+        change_speed(&mut rig, Left, SpeedChange::Faster);
+        rig.wait(6.0);
+        assert_ne!(rig.color(Left), rig.color(Center));
+        let before = rig.colors();
+        change_speed(&mut rig, Left, SpeedChange::Slower);
+        assert_eq!(rig.colors(), before);
+        rig.wait(0.25);
+        assert_ne!(rig.color(Left), rig.color(Center));
+        rig.wait(0.25);
+        assert_eq!(rig.color(Left), rig.color(Center));
+    }
+
+    #[test]
+    fn a_speed_change_during_a_sync_fade_does_not_jump() {
+        let mut rig = Rig::new();
+        rig.kbdrgb("cycle -t 5 F00 00F");
+        change_speed(&mut rig, Left, SpeedChange::Faster);
+        rig.wait(6.0);
+        change_speed(&mut rig, Left, SpeedChange::Slower);
+        rig.wait(0.2);
+        for speed in [SpeedChange::Slower, SpeedChange::Faster] {
+            let before = rig.colors();
+            change_speed(&mut rig, Left, speed);
+            assert_eq!(rig.colors(), before);
+            rig.wait(0.1);
+        }
+    }
+
+    #[test]
+    fn a_new_setting_removes_a_sync_fade() {
+        let mut rig = Rig::new();
+        rig.kbdrgb("cycle -t 5 F00 00F");
+        change_speed(&mut rig, Left, SpeedChange::Faster);
+        rig.wait(6.0);
+        change_speed(&mut rig, Left, SpeedChange::Slower);
+        assert!(rig.state.sync_fades[Left].is_some());
+        rig.kbdrgb("cycle -t 5 0F0 FFF");
+        assert_eq!(rig.color(Left), rig.color(Center));
+    }
+
+    #[test]
+    fn a_command_that_changes_only_the_period_does_not_jump() {
+        let mut rig = Rig::new();
+        rig.kbdrgb("rainbow -t 10");
+        rig.wait(7.7);
+        let before = rig.colors();
+        rig.kbdrgb("rainbow -t 3");
+        assert_eq!(rig.colors(), before);
+    }
+
+    #[test]
+    fn undo_and_redo_of_a_speed_change_do_not_jump() {
+        let mut rig = Rig::new();
+        rig.kbdrgb("rainbow -t 5");
+        rig.wait(3.0);
+        change_speed(&mut rig, Target::All, SpeedChange::Slower);
+        rig.wait(4.1);
+        change_speed(&mut rig, Right, SpeedChange::Slower);
+        rig.wait(4.1);
+        for _ in 0..2 {
+            let before = rig.colors();
+            rig.state.undo(rig.now);
+            assert_eq!(rig.colors(), before);
+            rig.wait(2.3);
+        }
+        for _ in 0..2 {
+            let before = rig.colors();
+            rig.state.redo(rig.now);
+            assert_eq!(rig.colors(), before);
+            rig.wait(2.3);
+        }
+    }
+
+    #[test]
+    fn zones_that_swap_their_periods_in_an_undo_do_not_jump() {
+        let mut rig = Rig::new();
+        rig.kbdrgb("zones 'rainbow 5' 'rainbow 4' 000000 000000");
+        rig.wait(3.3);
+        let now = rig.now;
+        let mut swap = crate::testing::actions("rainbow -z left -t 4");
+        swap.extend(crate::testing::actions("rainbow -z center -t 5"));
+        let before = rig.colors();
+        rig.state.run(&swap, true, now);
+        assert_eq!(rig.colors(), before);
+        rig.wait(3.3);
+        let before = rig.colors();
+        rig.state.undo(rig.now);
+        assert_eq!(rig.colors(), before);
+    }
+
+    /// Runs pseudorandom changes, and checks that zones with the same cycle are synchronized and that
+    /// speed changes don't jump.
+    #[test]
+    fn zones_with_the_same_cycle_and_period_are_always_synchronized() {
+        let mut rig = Rig::new();
+        rig.kbdrgb("cycle -t 5 F00 00F");
+        let mut random: u32 = 1;
+        let mut next = |count: u32| {
+            random = random.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (random >> 16) % count
+        };
+        for _ in 0..5000 {
+            let zone = Zone::ALL[next(4) as usize];
+            let target = if next(3) == 0 {
+                Target::All
+            } else {
+                zone.into()
+            };
+            let speed = if next(2) == 0 {
+                SpeedChange::Faster
+            } else {
+                SpeedChange::Slower
+            };
+            let before = rig.colors();
+            match next(8) {
+                0 => drop(rig.kbdrgb(&format!("cycle -t 5 -z {target} F00 00F"))),
+                1 => drop(rig.kbdrgb(&format!("cycle -t 4 -d 3 -z {target} F00 00F"))),
+                2 => drop(rig.kbdrgb(&format!("color -z {target} 0F0"))),
+                3 => drop(rig.state.undo(rig.now)),
+                4 => drop(rig.state.redo(rig.now)),
+                _ => {
+                    change_speed(&mut rig, target, speed);
+                    assert_eq!(rig.colors(), before);
+                }
+            }
+            rig.wait(0.5 + f64::from(next(100)) / 37.0);
+            for zone in Zone::ALL {
+                for other in Zone::ALL {
+                    if rig.setting(zone) == rig.setting(other) {
+                        assert_eq!(rig.color(zone), rig.color(other));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_offsets_of_the_scene_are_saved() {
+        let mut rig = Rig::new();
+        rig.kbdrgb("rainbow -t 5");
+        rig.wait(3.0);
+        change_speed(&mut rig, Target::All, SpeedChange::Slower);
+        change_speed(&mut rig, Target::All, SpeedChange::Slower);
+        assert_eq!(rig.state.scene_offsets().len(), 1);
+        rig.kbdrgb("color F00");
+        assert_eq!(rig.state.scene_offsets(), Offsets::new());
     }
 
     #[test]
@@ -834,8 +1120,8 @@ mod tests {
     fn with_nothing_to_undo_the_whole_keyboard_turns_white() {
         let mut rig = Rig::new();
         rig.kbdrgb("color FF0000");
-        rig.state.undo();
-        rig.state.undo();
+        rig.state.undo(rig.now);
+        rig.state.undo(rig.now);
         assert_eq!(rig.colors(), ["FFFFFF"; 4]);
     }
 
@@ -846,16 +1132,16 @@ mod tests {
         rig.kbdrgb("zones 00FF00 0000FF FFFF00 FF00AA");
         rig.kbdrgb("color -z center 0000AA");
         assert_eq!(
-            rig.state.undo(),
+            rig.state.undo(rig.now),
             Changed {
                 zones: Zone::ALL.to_vec(),
                 scene: true
             }
         );
         assert_eq!(rig.colors(), ["00FF00", "0000FF", "FFFF00", "FF00AA"]);
-        rig.state.undo();
+        rig.state.undo(rig.now);
         assert_eq!(rig.colors(), ["FF0000"; 4]);
-        rig.state.undo();
+        rig.state.undo(rig.now);
         assert_eq!(rig.colors(), ["FFFFFF"; 4]);
     }
 
@@ -865,13 +1151,13 @@ mod tests {
         rig.kbdrgb("rainbow -z right");
         rig.kbdrgb("cycle -z right 112233 445566");
         rig.wait(7.3);
-        rig.state.undo();
+        rig.state.undo(rig.now);
         assert_eq!(rig.setting(Right), "rainbow 0.6");
         let mut fresh = Rig::new();
         fresh.kbdrgb("rainbow -z right");
         fresh.wait(7.3);
         assert_eq!(rig.color(Right), fresh.color(Right));
-        rig.state.undo();
+        rig.state.undo(rig.now);
         assert_eq!(rig.state.fading(), []);
     }
 
@@ -881,7 +1167,7 @@ mod tests {
         rig.kbdrgb("color -z center -t 2 AA00AA");
         rig.kbdrgb("cycle -z extra 112233 445566");
         rig.wait(0.3);
-        rig.state.undo();
+        rig.state.undo(rig.now);
         assert_eq!(rig.color(Center), "AA00AA");
         assert_eq!(rig.color(Extra), "FFFFFF");
         assert_eq!(rig.state.fading(), []);
@@ -895,10 +1181,10 @@ mod tests {
         rig.kbdrgb("color -z center 0000AA");
         rig.kbdrgb("pulse -z left -d 100 FF0000");
         rig.kbdrgb("color -z center 0000BB");
-        rig.state.undo();
+        rig.state.undo(rig.now);
         assert_eq!(rig.colors(), ["00FF00", "0000AA", "00FF00", "00FF00"]);
         assert_eq!(rig.state.fading(), []);
-        rig.state.undo();
+        rig.state.undo(rig.now);
         assert_eq!(rig.colors(), ["00FF00"; 4]);
     }
 
@@ -910,7 +1196,7 @@ mod tests {
         let last = rig.color(Left);
         rig.kbdrgb("color -z center 0000BB");
         rig.kbdrgb("color -z center 0000CC");
-        rig.state.undo();
+        rig.state.undo(rig.now);
         assert_eq!(rig.color(Left), last);
         assert_eq!(rig.color(Center), "0000BB");
     }
@@ -921,17 +1207,17 @@ mod tests {
         rig.kbdrgb("color 111111");
         rig.kbdrgb("cycle -z left 112233 445566");
         rig.kbdrgb("color -z right 222222");
-        rig.state.undo();
-        rig.state.undo();
+        rig.state.undo(rig.now);
+        rig.state.undo(rig.now);
         assert_eq!(rig.colors(), ["111111"; 4]);
         rig.wait(7.5);
-        assert!(rig.state.redo().is_some());
+        assert!(rig.state.redo(rig.now).is_some());
         assert_eq!(rig.setting(Left), "112233 445566 1");
         assert_eq!(rig.color(Left), mix("445566", "112233", 0.5));
         assert_eq!(rig.color(Right), "111111");
-        rig.state.redo();
+        rig.state.redo(rig.now);
         assert_eq!(rig.color(Right), "222222");
-        assert_eq!(rig.state.redo(), None);
+        assert_eq!(rig.state.redo(rig.now), None);
         assert_eq!(rig.color(Right), "222222");
     }
 
@@ -939,11 +1225,11 @@ mod tests {
     fn a_new_change_ends_redo() {
         let mut rig = Rig::new();
         rig.kbdrgb("color FF0000");
-        rig.state.undo();
+        rig.state.undo(rig.now);
         rig.kbdrgb("color 333333");
-        assert_eq!(rig.state.redo(), None);
+        assert_eq!(rig.state.redo(rig.now), None);
         assert_eq!(rig.colors(), ["333333"; 4]);
-        rig.state.undo();
+        rig.state.undo(rig.now);
         assert_eq!(rig.colors(), ["FFFFFF"; 4]);
     }
 
@@ -957,7 +1243,7 @@ mod tests {
         rig.state.run(&[green], true, now);
         rig.state.run(&[blue], false, now);
         assert_eq!(rig.colors(), ["00FF00", "0000FF", "FF0000", "FF0000"]);
-        rig.state.undo();
+        rig.state.undo(rig.now);
         assert_eq!(rig.colors(), ["FF0000"; 4]);
     }
 
@@ -968,9 +1254,9 @@ mod tests {
         rig.kbdrgb("color FF0000");
         rig.kbdrgb("color FF0000");
         rig.kbdrgb("color 00FF00");
-        rig.state.undo();
+        rig.state.undo(rig.now);
         assert_eq!(rig.colors(), ["FF0000"; 4]);
-        rig.state.undo();
+        rig.state.undo(rig.now);
         assert_eq!(rig.colors(), ["444444"; 4]);
     }
 
@@ -985,10 +1271,10 @@ mod tests {
             rig.kbdrgb(&format!("color {i:06X}"));
         }
         for _ in 0..5 {
-            rig.state.undo();
+            rig.state.undo(rig.now);
         }
         assert_eq!(rig.colors(), ["000009"; 4]);
-        rig.state.undo();
+        rig.state.undo(rig.now);
         assert_eq!(rig.colors(), ["FFFFFF"; 4]);
     }
 
@@ -997,7 +1283,7 @@ mod tests {
         let mut rig = Rig::new();
         rig.kbdrgb("color FF0000");
         rig.kbdrgb("color 00FF00");
-        rig.state.undo();
+        rig.state.undo(rig.now);
         assert_eq!(rig.state.history().to_string(), "1 to undo, 1 to redo");
     }
 }

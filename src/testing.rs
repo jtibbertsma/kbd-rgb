@@ -11,8 +11,9 @@ use crate::color::Color;
 use crate::daemon::config::Config;
 use crate::daemon::desktop::{Answer, Desktop, Window};
 use crate::daemon::lights::Lights;
+use crate::daemon::lights::clock::Clock;
 use crate::daemon::lights::output::Output;
-use crate::daemon::lights::state::{Changed, Scene, State};
+use crate::daemon::lights::state::{Changed, Offsets, Scene, State};
 use crate::daemon::lights::store::Store;
 use crate::leds::LedWriter;
 use crate::request::Request;
@@ -38,6 +39,7 @@ impl Rig {
         let default_color = config.palette.colors[0];
         let state = State::new(
             Scene::filled(&Setting::Color(default_color)),
+            Offsets::new(),
             now,
             default_color,
             config.undo_depth,
@@ -77,26 +79,41 @@ impl Rig {
     }
 }
 
-/// Creates a [`Lights`] from `config`, like the daemon does when it starts.
+/// Creates a [`Lights`] from `config`, like the daemon does when it starts. The machine booted at
+/// `now`.
 pub(crate) fn lights<W: LedWriter>(
     config: &Config,
     leds: W,
     state_file: &Path,
     now: Instant,
 ) -> Lights<W> {
+    restarted_lights(config, leds, state_file, now, now)
+}
+
+/// Creates a [`Lights`] like [`lights`] does, but the machine booted at `boot`. `real` is the
+/// current real time.
+pub(crate) fn restarted_lights<W: LedWriter>(
+    config: &Config,
+    leds: W,
+    state_file: &Path,
+    boot: Instant,
+    real: Instant,
+) -> Lights<W> {
     let store = Store::new(state_file);
     let default_color = config.palette.colors[0];
-    let scene = store.load(default_color);
+    let saved = store.load(default_color);
+    let clock = Clock::new(saved.paused, real.saturating_duration_since(boot));
     let state = State::new(
-        scene,
-        now,
+        saved.scene,
+        saved.offsets,
+        boot,
         default_color,
         config.undo_depth,
         config.caps.clone(),
         config.effects(),
     );
     let output = Output::new(leds, config.frame, config.visible_step);
-    Lights::new(state, output, store, now)
+    Lights::new(state, output, store, clock, real)
 }
 
 /// Parses the arguments of a `kbdrgb` command line into actions.

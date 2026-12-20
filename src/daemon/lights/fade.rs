@@ -10,17 +10,20 @@ use crate::zone::Zone;
 
 /// The color after `steps` fades through a loop of `count` colors. `curve(i)` is the curve of the
 /// fade into color `i`. For example, 1.5 steps is halfway between the second and third colors.
+/// `steps` can be negative.
 fn blend(
     count: usize,
     color: impl Fn(usize) -> Color,
     curve: impl Fn(usize) -> Ease,
     steps: f64,
 ) -> Color {
+    #[expect(clippy::cast_precision_loss, reason = "count is far below 2^52")]
+    let steps = steps.rem_euclid(count as f64);
     let whole = steps.floor();
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "steps is never negative, and a cast of a number that is too large gives the largest usize"
+        reason = "rem_euclid gives a number from 0 to count"
     )]
     let here = whole as usize % count;
     let next = (here + 1) % count;
@@ -29,32 +32,37 @@ fn blend(
 
 /// The number of fades in `time` if each one lasts for `period`. The fractional part is the
 /// progress of the current fade.
-fn steps(time: Duration, period: Duration) -> f64 {
+pub(super) fn steps(time: Duration, period: Duration) -> f64 {
     time.as_secs_f64() / period.as_secs_f64()
 }
 
-/// The color of `zone` while it has `effect`. `elapsed` is the time since `State::epoch`.
+/// The color of `zone` while it has `effect`. `position` is the number of fades since the start of
+/// the effect's loop.
 pub(super) fn effect_color(
     effect: &Effect,
     zone: Zone,
-    elapsed: Duration,
+    position: f64,
     settings: &Effects,
 ) -> Color {
-    let steps = steps(elapsed, effect.period.get());
     match &effect.pattern {
         Pattern::Cycle(cycle) => {
             let cycle = cycle.steps();
-            blend(cycle.len(), |i| cycle[i].color, |i| cycle[i].curve, steps)
+            blend(
+                cycle.len(),
+                |i| cycle[i].color,
+                |i| cycle[i].curve,
+                position,
+            )
         }
         Pattern::Rainbow { ease } => {
             let colors = &settings.rainbow.colors;
             #[expect(clippy::cast_precision_loss, reason = "the index is at most 3")]
             let offset = zone.index() as f64 * settings.rainbow.lag;
-            blend(colors.len(), |i| colors[i], |_| *ease, steps + offset)
+            blend(colors.len(), |i| colors[i], |_| *ease, position + offset)
         }
         Pattern::Pulse { color, ease } => {
             let colors = [*color, Color::BLACK.mix(*color, settings.pulse.dim)];
-            blend(2, |i| colors[i], |_| *ease, steps)
+            blend(2, |i| colors[i], |_| *ease, position)
         }
     }
 }
@@ -93,6 +101,24 @@ impl Transition {
     }
 }
 
+/// A short fade from a zone's previous color to its effect's current color. It prevents a color jump
+/// when the zone has to synchronize with another zone.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct SyncFade {
+    pub(super) from: Color,
+    pub(super) start: Instant,
+}
+
+impl SyncFade {
+    pub(super) const LENGTH: Duration = Duration::from_millis(500);
+
+    /// The zone's color at `now`. `effect` is the color that the effect has at `now`.
+    pub(super) fn color_at(&self, effect: Color, now: Instant) -> Color {
+        let progress = steps(now.saturating_duration_since(self.start), SyncFade::LENGTH);
+        self.from.mix(effect, progress.min(1.0))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
@@ -122,7 +148,7 @@ mod tests {
         effect_color(
             effect,
             zone,
-            Duration::from_secs_f64(seconds),
+            seconds / effect.period.get().as_secs_f64(),
             &Effects::default(),
         )
     }
@@ -164,6 +190,30 @@ mod tests {
         );
         assert_eq!(at(&effect, Zone::Left, 1.5), yellow.mix(blue, snap.at(0.5)));
         assert_eq!(at(&effect, Zone::Left, 2.5), blue.mix(red, 0.5));
+    }
+
+    #[test]
+    fn a_negative_position_continues_the_loop_backwards() {
+        let effect = cycle(&[("FF0000", Ease::LINEAR), ("0000FF", Ease::LINEAR)], 1.0);
+        assert_eq!(
+            at(&effect, Zone::Left, -0.25),
+            at(&effect, Zone::Left, 1.75)
+        );
+        assert_eq!(at(&effect, Zone::Left, -1e-20), color("FF0000"));
+    }
+
+    #[test]
+    fn a_sync_fade_goes_from_the_old_color_to_the_effects_moving_color() {
+        let start = Instant::now();
+        let fade = SyncFade {
+            from: Color::BLACK,
+            start,
+        };
+        let red = color("FF0000");
+        let half = SyncFade::LENGTH / 2;
+        assert_eq!(fade.color_at(red, start), Color::BLACK);
+        assert_eq!(fade.color_at(Color::WHITE, start + half), color("808080"));
+        assert_eq!(fade.color_at(red, start + SyncFade::LENGTH * 3), red);
     }
 
     #[test]

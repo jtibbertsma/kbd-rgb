@@ -3,6 +3,7 @@
 //! Other threads send messages to the `lights` thread through a [`LightsHandle`], so no locks are
 //! needed. The thread waits for the next message or the next fade frame, whichever comes first.
 
+pub(crate) mod clock;
 mod fade;
 mod frames;
 mod history;
@@ -15,9 +16,10 @@ use std::thread;
 use std::time::Instant;
 use std::{fmt, io};
 
+use self::clock::Clock;
 use self::output::{Output, bar_last};
 use self::state::{Changed, State};
-use self::store::Store;
+use self::store::{Saved, Store};
 use crate::action::Action;
 use crate::leds::LedWriter;
 use crate::request::ZoneStatus;
@@ -88,21 +90,31 @@ impl LightsHandle {
 }
 
 /// The lights. `state` computes the color of each zone, `output` writes the colors to the keyboard,
-/// and `store` saves the scene to the state file.
+/// and `store` saves the scene to the state file. Every time is in effect time, except the
+/// parameters named `real`, which are in real time.
 #[derive(Debug)]
 pub(crate) struct Lights<W> {
     state: State,
     output: Output<W>,
     store: Store,
+    clock: Clock,
 }
 
 impl<W: LedWriter> Lights<W> {
     /// Creates the lights, and writes the initial colors.
-    pub(crate) fn new(state: State, output: Output<W>, store: Store, now: Instant) -> Self {
+    pub(crate) fn new(
+        state: State,
+        output: Output<W>,
+        store: Store,
+        clock: Clock,
+        real: Instant,
+    ) -> Self {
+        let now = clock.effect_time(real);
         let mut lights = Lights {
             state,
             output,
             store,
+            clock,
         };
         lights.draw(&Zone::ALL, now);
         lights
@@ -121,7 +133,7 @@ impl<W: LedWriter> Lights<W> {
                 speed,
                 new_step,
             } => {
-                let changed = self.state.change_speed(target, speed, new_step);
+                let changed = self.state.change_speed(target, speed, new_step, now);
                 for &zone in &changed.zones {
                     let setting = text::describe(&self.state.setting(zone));
                     log::info!("speed: {zone}={setting}");
@@ -129,12 +141,12 @@ impl<W: LedWriter> Lights<W> {
                 changed
             }
             Command::Undo => {
-                let changed = self.state.undo();
+                let changed = self.state.undo(now);
                 log::info!("undo: {}", self.scene_text());
                 changed
             }
             Command::Redo => {
-                let Some(changed) = self.state.redo() else {
+                let Some(changed) = self.state.redo(now) else {
                     log::info!("redo: nothing to redo");
                     return;
                 };
@@ -194,12 +206,35 @@ impl<W: LedWriter> Lights<W> {
     }
 
     fn save_if_changed(&self, changed: &Changed) {
-        if !changed.scene {
-            return;
+        if changed.scene {
+            self.save();
         }
-        if let Err(error) = self.store.save(self.state.scene()) {
+    }
+
+    fn save(&self) {
+        let saved = Saved {
+            scene: self.state.scene().clone(),
+            paused: self.clock.paused(),
+            offsets: self.state.scene_offsets(),
+        };
+        if let Err(error) = self.store.save(&saved) {
             log::warn!("save failed: {error}");
         }
+    }
+
+    /// Converts `real` to effect time. If the thread was frozen because the system was asleep, this
+    /// pauses the effects first, so that their colors don't jump.
+    fn effect_time(&mut self, real: Instant) -> Instant {
+        if let Some(due) = self.next_due()
+            && let Some(paused) = self.clock.pause_if_late(due, real)
+        {
+            log::info!("paused the effects for {:.1} seconds", paused.as_secs_f64());
+            // When the system wakes up, the driver writes the extra zone last, so the light bar may
+            // have the wrong color.
+            self.draw(&Zone::ALL, due);
+            self.save();
+        }
+        self.clock.effect_time(real)
     }
 
     fn next_due(&self) -> Option<Instant> {
@@ -230,6 +265,7 @@ impl<W: LedWriter> Lights<W> {
         loop {
             let message = match self.next_due() {
                 Some(due) => {
+                    let due = self.clock.real_time(due);
                     match inbox.recv_timeout(due.saturating_duration_since(Instant::now())) {
                         Ok(message) => Some(message),
                         Err(RecvTimeoutError::Timeout) => None,
@@ -241,7 +277,7 @@ impl<W: LedWriter> Lights<W> {
                     Err(_) => return,
                 },
             };
-            let now = Instant::now();
+            let now = self.effect_time(Instant::now());
             match message {
                 None => self.tick(now),
                 Some(Message::Command(command)) => self.carry_out(command, now),
@@ -283,7 +319,7 @@ mod tests {
 
     use super::*;
     use crate::daemon::config::Config;
-    use crate::testing::{FakeLeds, actions, lights};
+    use crate::testing::{FakeLeds, actions, lights, restarted_lights};
     use crate::zone::Zone::{Center, Extra, Left, Right};
 
     /// Lights that write to fake LEDs and save to a temporary directory.
@@ -705,6 +741,88 @@ mod tests {
         let due = fixture.lights.next_due().unwrap();
         assert!(due + Duration::from_millis(1) > fixture.now);
         assert!(due <= fixture.now + Duration::from_nanos(1_000_000_000 / 30) * 4);
+    }
+
+    /// Simulates a suspend in which the processes are frozen for 7 seconds of real time.
+    fn suspend(fixture: &mut Fixture) {
+        let due = fixture.lights.next_due().unwrap();
+        let woken = fixture.lights.clock.real_time(due) + Duration::from_secs(7);
+        fixture.now = fixture.lights.effect_time(woken);
+        assert_eq!(fixture.now, due);
+    }
+
+    #[test]
+    fn after_a_suspend_every_fade_continues_from_the_colors_it_had() {
+        let mut fixture = Fixture::new();
+        fixture.kbdrgb("zones 'F00 00F 5' 'rainbow 10' 'pulse 0F0 3' 000000");
+        fixture.kbdrgb("pulse -z right -t 3 -d 20 0F0");
+        fixture.kbdrgb("color -z extra -t 10 FFF");
+        fixture.run_for(4.0);
+        let colors = |fixture: &Fixture| {
+            Zone::ALL.map(|zone| {
+                let due = fixture.lights.next_due().unwrap();
+                fixture.lights.state.color_at(zone, due)
+            })
+        };
+        let before = colors(&fixture);
+        let left = fixture.lights.status(fixture.lights.next_due().unwrap())[Right].time_left;
+        fixture.leds.take();
+        suspend(&mut fixture);
+        let writes = fixture.leds.take();
+        assert_eq!(writes.len(), 4);
+        assert_eq!(writes[3].0, Center);
+        for (zone, color) in writes {
+            assert_eq!(color, before[zone.index()]);
+        }
+        assert_eq!(fixture.lights.status(fixture.now)[Right].time_left, left);
+        assert_eq!(fixture.saved()["paused"], json!(7.0));
+    }
+
+    #[test]
+    fn a_frame_that_is_a_little_late_does_not_pause_the_effects() {
+        let mut fixture = Fixture::new();
+        fixture.kbdrgb("rainbow");
+        fixture.leds.take();
+        let late = fixture.lights.next_due().unwrap() + Duration::from_millis(500);
+        assert_eq!(fixture.lights.effect_time(late), late);
+        assert_eq!(fixture.leds.take(), []);
+    }
+
+    #[test]
+    fn a_restart_after_a_suspend_and_speed_changes_keeps_the_colors() {
+        let mut fixture = Fixture::new();
+        let boot = fixture.now;
+        fixture.kbdrgb("zones 'rainbow 5' 'rainbow 5' 'F00 00F 3' 'pulse 0F0 2'");
+        for (zone, speed) in [
+            (Target::All, SpeedChange::Slower),
+            (Left.into(), SpeedChange::Faster),
+        ] {
+            fixture.run_for(3.21);
+            suspend(&mut fixture);
+            let command = Command::ChangeSpeed {
+                target: zone,
+                speed,
+                new_step: true,
+            };
+            fixture.lights.carry_out(command, fixture.now);
+        }
+        fixture.run_for(8.0);
+        let real = fixture.lights.clock.real_time(fixture.now);
+        let restarted = restarted_lights(
+            &Config::default(),
+            FakeLeds::default(),
+            &fixture.state_file,
+            boot,
+            real,
+        );
+        let now = restarted.clock.effect_time(real);
+        assert_eq!(now, fixture.now);
+        for zone in Zone::ALL {
+            assert_eq!(
+                restarted.state.color_at(zone, now),
+                fixture.lights.state.color_at(zone, now)
+            );
+        }
     }
 
     #[test]
