@@ -32,13 +32,11 @@ zbus = { version = "6.6.0", default-features = false, features = ["default-rt", 
 [lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
-# An item that other crates can't reach says `pub(crate)`, so `pub` always means "used by a binary".
 unreachable_pub = "warn"
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 
 [profile.release]
-# A panic is a bug. Aborting ends the whole daemon, so the kernel releases the keyboard grab and
-# systemd restarts the service. Unwinding would only end the thread that panicked.
+# Abort on a panic, so that the kernel releases the keyboard and systemd restarts the daemon.
 panic = "abort"

@@ -1,8 +1,7 @@
-//! The keyboard's lights, and the thread that owns them.
+//! The keyboard's lights, and the `lights` thread that owns them.
 //!
-//! One thread, named `lights`, owns the [`Lights`]. Every other thread holds a [`LightsHandle`]
-//! and sends it messages, so nothing is shared and nothing needs a lock. The thread waits for the
-//! next message or for the next fade frame, whichever comes first.
+//! Other threads send messages to the `lights` thread through a [`LightsHandle`], so no locks are
+//! needed. The thread waits for the next message or the next fade frame, whichever comes first.
 
 mod fade;
 mod frames;
@@ -26,11 +25,12 @@ use crate::setting::Setting;
 use crate::text;
 use crate::zone::{PerZone, Zone};
 
-/// A change to the lights that another thread asks for.
+/// A change to the lights that another thread requests.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Command {
-    /// Runs `actions`. With `new_step`, they start a new undo step. Without it, they belong to the
-    /// step before them, so that everything in one hold of Menu is undone together.
+    /// Runs `actions`. If `new_step` is true, they start a new undo step. Otherwise, they are added
+    /// to the previous undo step, so that all changes during one hold of the mod key are undone
+    /// together.
     Run {
         actions: Vec<Action>,
         new_step: bool,
@@ -42,36 +42,25 @@ pub(crate) enum Command {
 
 enum Message {
     Command(Command),
-    Setting {
-        zone: Zone,
-        reply: Sender<Setting>,
-    },
-    Status {
-        reply: Sender<PerZone<ZoneStatus>>,
-    },
-    /// Asks for a reply once every message before this one has been carried out.
-    Sync {
-        reply: Sender<()>,
-    },
+    Setting { zone: Zone, reply: Sender<Setting> },
+    Status { reply: Sender<PerZone<ZoneStatus>> },
+    Sync { reply: Sender<()> },
 }
 
-/// What a thread uses to change the lights and to ask about them. Cloning it gives another thread
-/// its own.
+/// A handle for sending messages to the `lights` thread. Each thread has its own clone.
 #[derive(Debug, Clone)]
 pub(crate) struct LightsHandle {
     sender: Sender<Message>,
 }
 
 impl LightsHandle {
-    /// Asks for `command` and returns at once. The lights thread carries commands out in the
-    /// order they were sent.
     pub(crate) fn send(&self, command: Command) {
         if self.sender.send(Message::Command(command)).is_err() {
             log::error!("the lights thread has stopped");
         }
     }
 
-    /// What `zone` is set to, or `None` if the lights thread has stopped.
+    /// The setting of `zone`, or `None` if the `lights` thread has stopped.
     pub(crate) fn setting(&self, zone: Zone) -> Option<Setting> {
         self.ask(|reply| Message::Setting { zone, reply })
     }
@@ -80,7 +69,7 @@ impl LightsHandle {
         self.ask(|reply| Message::Status { reply })
     }
 
-    /// Waits until every command sent before this call has been carried out.
+    /// Waits until every command sent before this call has run.
     pub(crate) fn sync(&self) {
         self.ask(|reply| Message::Sync { reply });
     }
@@ -92,9 +81,8 @@ impl LightsHandle {
     }
 }
 
-/// The lights. The state decides what color each zone should have, the output writes colors to the
-/// keyboard, and the store saves the scene. The output asks the state for colors, and the state
-/// never calls the output.
+/// The lights. `state` computes the color of each zone, `output` writes the colors to the keyboard,
+/// and `store` saves the scene to the state file.
 #[derive(Debug)]
 pub(crate) struct Lights<W> {
     state: State,
@@ -103,7 +91,7 @@ pub(crate) struct Lights<W> {
 }
 
 impl<W: LedWriter> Lights<W> {
-    /// Puts the state's colors on the keyboard.
+    /// Creates the lights, and writes the initial colors.
     pub(crate) fn new(state: State, output: Output<W>, store: Store, now: Instant) -> Self {
         let mut lights = Lights {
             state,
@@ -141,8 +129,8 @@ impl<W: LedWriter> Lights<W> {
         self.save_if_changed(&changed);
     }
 
-    /// The zone that the light bar follows after a change to `changed`. While nothing is fading,
-    /// it's the most central zone that changed.
+    /// The zone that the light bar should match. If no zone is fading, this is the most central
+    /// zone in `changed`.
     fn bar_zone(&self, changed: &[Zone]) -> Option<Zone> {
         self.state.bar_zone().or_else(|| {
             Zone::MIDDLE_FIRST
@@ -151,8 +139,8 @@ impl<W: LedWriter> Lights<W> {
         })
     }
 
-    /// Draws a fade frame. It first ends the transitions and timed effects whose time is up, and
-    /// their last colors are written right away.
+    /// Draws a fade frame. Transitions and timed effects that have expired are ended first, and
+    /// their final colors are written immediately.
     fn tick(&mut self, now: Instant) {
         let ended = self.state.expire(now);
         let bar = self.bar_zone(&ended.zones);
@@ -181,7 +169,8 @@ impl<W: LedWriter> Lights<W> {
             self.output.draw(zone, self.state.color_at(zone, now), now);
         }
         if let Some(bar) = bar {
-            self.output.end_on(bar, self.state.color_at(bar, now), now);
+            self.output
+                .update_light_bar(bar, self.state.color_at(bar, now), now);
         }
         self.output.schedule(&self.state.fading(), now);
     }
@@ -218,8 +207,7 @@ impl<W: LedWriter> Lights<W> {
         format!("{} ({})", zones.join(" "), self.state.history())
     }
 
-    /// Carries out the messages from `inbox` and draws fade frames, until every [`LightsHandle`]
-    /// is gone.
+    /// Handles messages from `inbox` and draws fade frames until every [`LightsHandle`] is dropped.
     fn serve(mut self, inbox: &Receiver<Message>) {
         loop {
             let message = match self.next_due() {
@@ -247,14 +235,14 @@ impl<W: LedWriter> Lights<W> {
     }
 }
 
-/// Sends the answer to a question. Sending fails only if the thread that asked has gone away, and
-/// then nobody is waiting for the answer.
+/// Sends a reply to the thread that asked. Sending only fails if that thread has stopped waiting,
+/// so the error is ignored.
 fn answer<T>(reply: &Sender<T>, answer: T) {
     let _ = reply.send(answer);
 }
 
-/// Starts the `lights` thread, which owns `lights` from here on. The thread ends when the handle
-/// and all of its clones have been dropped.
+/// Starts the `lights` thread, which owns `lights`. The thread ends when the handle and all of its
+/// clones have been dropped.
 pub(crate) fn spawn<W>(lights: Lights<W>) -> io::Result<LightsHandle>
 where
     W: LedWriter + Send + 'static,
@@ -320,8 +308,8 @@ mod tests {
             self.lights.carry_out(run(line), self.now);
         }
 
-        /// Draws frames as the thread does, for `seconds`, and returns each write with the time it
-        /// happened at, counted from the start of the call.
+        /// Draws frames for `seconds`, like the `lights` thread does. Returns each write, and its
+        /// time since the start of the call.
         fn run_for(&mut self, seconds: f64) -> Vec<(Duration, Zone)> {
             let start = self.now;
             let end = start + Duration::from_secs_f64(seconds);
@@ -545,7 +533,7 @@ mod tests {
         }
     }
 
-    /// The zone that was written last at each moment that had a write.
+    /// The last zone that was written at each time that has a write.
     fn ends(writes: &[(Duration, Zone)]) -> Vec<Zone> {
         writes
             .chunk_by(|a, b| a.0 == b.0)

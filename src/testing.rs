@@ -20,26 +20,26 @@ use crate::setting::{Effect, Period, Setting};
 use crate::text;
 use crate::zone::Zone;
 
-/// A state and a time. Tests run `kbdrgb` command lines on the state, move the time forward, and
-/// look at the colors.
+/// A state with a simulated clock. Tests use it to run `kbdrgb` command lines and check the colors
+/// at different times.
 pub(crate) struct Rig {
     pub(crate) state: State,
     pub(crate) now: Instant,
 }
 
 impl Rig {
-    /// A rig with the default settings and a white keyboard.
+    /// A rig with the default settings.
     pub(crate) fn new() -> Self {
         Rig::with(&Config::default())
     }
 
     pub(crate) fn with(config: &Config) -> Self {
         let now = Instant::now();
-        let white = config.palette.colors[0];
+        let default_color = config.palette.colors[0];
         let state = State::new(
-            Scene::filled(&Setting::Color(white)),
+            Scene::filled(&Setting::Color(default_color)),
             now,
-            white,
+            default_color,
             config.undo_depth,
             config.caps.clone(),
             config.effects(),
@@ -53,7 +53,7 @@ impl Rig {
         self.state.run(&actions(line), true, self.now)
     }
 
-    /// Moves the time forward, and ends the transitions and timed effects whose time is up.
+    /// Moves the clock forward, and ends the transitions and timed effects that have expired.
     pub(crate) fn wait(&mut self, seconds: f64) -> Changed {
         self.now += Duration::from_secs_f64(seconds);
         self.state.expire(self.now)
@@ -67,7 +67,7 @@ impl Rig {
         Zone::ALL.map(|zone| self.color(zone))
     }
 
-    /// What `zone` is set to, as the color dialog writes it.
+    /// The setting of `zone` in the color dialog's syntax.
     pub(crate) fn setting(&self, zone: Zone) -> String {
         text::describe(&self.state.setting(zone))
     }
@@ -77,7 +77,7 @@ impl Rig {
     }
 }
 
-/// Lights that write to `leds` and save to `state_file`, with the scene that the file holds.
+/// Creates a [`Lights`] from `config`, like the daemon does when it starts.
 pub(crate) fn lights<W: LedWriter>(
     config: &Config,
     leds: W,
@@ -85,12 +85,12 @@ pub(crate) fn lights<W: LedWriter>(
     now: Instant,
 ) -> Lights<W> {
     let store = Store::new(state_file);
-    let white = config.palette.colors[0];
-    let scene = store.load(white);
+    let default_color = config.palette.colors[0];
+    let scene = store.load(default_color);
     let state = State::new(
         scene,
         now,
-        white,
+        default_color,
         config.undo_depth,
         config.caps.clone(),
         config.effects(),
@@ -99,7 +99,7 @@ pub(crate) fn lights<W: LedWriter>(
     Lights::new(state, output, store, now)
 }
 
-/// The actions that the arguments of a `kbdrgb` command line ask for.
+/// Parses the arguments of a `kbdrgb` command line into actions.
 pub(crate) fn actions(line: &str) -> Vec<Action> {
     let arguments = shlex::split(line).expect("the quotes in the line match");
     match cli::parse(arguments) {
@@ -108,7 +108,7 @@ pub(crate) fn actions(line: &str) -> Vec<Action> {
     }
 }
 
-/// The setting that `action` gives a zone. An effect without a time gets one second.
+/// The setting that `action` applies to a zone. The default period of an effect is one second.
 pub(crate) fn setting_of(action: &Action) -> Setting {
     match &action.change {
         Change::Color { color, .. } => Setting::Color(*color),
@@ -121,7 +121,7 @@ pub(crate) fn setting_of(action: &Action) -> Setting {
     }
 }
 
-/// An LED writer that records each write, for tests to look at.
+/// An LED writer that records each write.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct FakeLeds {
     record: Arc<Mutex<Record>>,
@@ -140,8 +140,8 @@ impl FakeLeds {
         std::mem::take(&mut self.record.lock().unwrap().writes)
     }
 
-    /// The last color written to each zone, as text. A zone that was never written gives an empty
-    /// string.
+    /// The last color written to each zone as text. The text is empty if the zone was never
+    /// written.
     pub(crate) fn colors(&self) -> [String; 4] {
         let last = self.record.lock().unwrap().last;
         last.map(|color| color.map(|color| color.to_string()).unwrap_or_default())
@@ -164,7 +164,7 @@ impl LedWriter for FakeLeds {
     }
 }
 
-/// A desktop whose boxes are answered from a script, and which records what it was asked to show.
+/// A fake desktop with scripted answers. It records every window and notification.
 #[derive(Debug, Default)]
 pub(crate) struct FakeDesktop {
     state: Mutex<FakeDesktopState>,
@@ -188,32 +188,32 @@ struct FakeDesktopState {
 }
 
 impl FakeDesktop {
-    /// Adds the answer to the next box that asks for text. A box with no answer left is cancelled.
+    /// Adds the answer to the next input window. If there are no answers left, the window is
+    /// cancelled.
     pub(crate) fn answer(&self, answer: Answer) {
         self.state.lock().unwrap().answers.push_back(answer);
     }
 
-    /// Makes boxes that ask for text stay open until their window is closed.
+    /// Makes input windows stay open until [`Window::close`] is called.
     pub(crate) fn answer_when_closed(&self) {
         self.state.lock().unwrap().answer_when_closed = true;
     }
 
-    /// Makes error boxes close without the user closing them.
+    /// Makes error windows act as if something other than the user closed them.
     pub(crate) fn fail_errors(&self) {
         self.state.lock().unwrap().errors_fail = true;
     }
 
-    /// Makes notifications fail to show, as they do when nobody is logged in, or show again.
+    /// If `hidden` is true, notifications fail, like they do when nobody is logged in.
     pub(crate) fn hide_notifications(&self, hidden: bool) {
         self.state.lock().unwrap().notifications_hidden = hidden;
     }
 
-    /// The prompt of each box that asked for text.
     pub(crate) fn prompts(&self) -> Vec<String> {
         self.state.lock().unwrap().prompts.clone()
     }
 
-    /// The text that each box that asked for text started with.
+    /// The initial text of each input window.
     pub(crate) fn entries(&self) -> Vec<String> {
         self.state.lock().unwrap().entries.clone()
     }
@@ -222,7 +222,7 @@ impl FakeDesktop {
         self.state.lock().unwrap().errors.clone()
     }
 
-    /// The notifications that were shown, each as its summary and its body.
+    /// The summary and body of each notification that appeared.
     pub(crate) fn notifications(&self) -> Vec<(String, String)> {
         self.state.lock().unwrap().notifications.clone()
     }
@@ -231,7 +231,7 @@ impl FakeDesktop {
         wait_for(|| self.state.lock().unwrap().entries.len() >= count);
     }
 
-    /// Waits until a box that was told to stay open has seen its window close.
+    /// Waits until an input window kept open by [`FakeDesktop::answer_when_closed`] has closed.
     pub(crate) fn wait_until_closed(&self) {
         wait_for(|| self.state.lock().unwrap().saw_window_close);
     }
@@ -276,7 +276,7 @@ impl Desktop for FakeDesktop {
     }
 }
 
-/// Waits until `done` returns true, and panics if that takes longer than 5 seconds.
+/// Waits until `done` returns true. Panics after 5 seconds.
 pub(crate) fn wait_for(done: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !done() {

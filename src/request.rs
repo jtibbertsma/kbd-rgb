@@ -1,7 +1,7 @@
-//! What `kbdrgb` sends to the daemon over its Unix socket, and what the daemon answers.
+//! The protocol between `kbdrgb` and the daemon.
 //!
-//! `kbdrgb` connects once for each command. It sends one [`Request`] as a line of JSON, and the
-//! daemon replies with one [`Response`] as a line of JSON.
+//! `kbdrgb` opens a new connection to the daemon's Unix socket for each command. It sends one
+//! [`Request`] as a line of JSON, and the daemon replies with one [`Response`] as a line of JSON.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -14,7 +14,6 @@ use crate::action::Action;
 use crate::setting::Setting;
 use crate::zone::PerZone;
 
-/// The socket that the daemon listens on unless its settings name another one.
 pub(crate) const DEFAULT_SOCKET: &str = "/run/kbd-rgb/socket";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -32,15 +31,15 @@ pub(crate) enum Request {
 pub(crate) enum Response {
     Done,
     Status(PerZone<ZoneStatus>),
-    /// The daemon didn't do what was asked, and this says why.
+    /// The daemon's reason for rejecting the request.
     Rejected(String),
 }
 
-/// What a zone is set to, for `kbdrgb status`.
+/// The setting of a zone, for `kbdrgb status`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ZoneStatus {
     pub(crate) setting: Setting,
-    /// How long the zone's timed effect has left, if it has one.
+    /// The time left in the zone's timed effect, or `None` if it doesn't have one.
     pub(crate) time_left: Option<Duration>,
 }
 
@@ -54,8 +53,7 @@ pub(crate) enum ReadError {
     Io(#[from] io::Error),
 }
 
-/// Reads one line of JSON from `stream`. A line longer than `max_bytes` is an error, so that a
-/// client can't make the reader hold an endless line in memory.
+/// Reads one line of JSON from `stream`. A line longer than `max_bytes` is an error.
 pub(crate) fn read<T: for<'de> Deserialize<'de>>(
     stream: impl Read,
     max_bytes: usize,
@@ -77,8 +75,7 @@ pub(crate) fn write<T: Serialize>(mut stream: impl Write, message: &T) -> io::Re
     stream.write_all(line.as_bytes())
 }
 
-/// Sends `request` to the daemon that listens on `socket`, and waits up to `timeout` for its
-/// answer.
+/// Writes `request` to `socket`, and waits up to `timeout` for the daemon's response.
 pub(crate) fn send(
     socket: &Path,
     request: &Request,
@@ -88,7 +85,7 @@ pub(crate) fn send(
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     write(&stream, request)?;
-    // No response is longer than a megabyte.
+    // A response is never longer than 1 MB.
     read(&stream, 1 << 20)
 }
 
@@ -148,8 +145,8 @@ mod tests {
         }
     }
 
-    /// The socket is writable by the user, so the daemon can't assume that a request came from
-    /// `kbdrgb`. Reading a request checks every value in it.
+    /// The user can write to the socket directly, so the daemon has to validate every request
+    /// instead of assuming that it came from `kbdrgb`.
     #[rstest]
     #[case(json!({"Run": [{"target": "top", "change": {"Color": {"color": "FF0000", "fade": 0.0, "curve": "linear"}}}]}))]
     #[case(json!({"Run": [{"target": "all", "change": {"Color": {"color": "zzz", "fade": 0.0, "curve": "linear"}}}]}))]

@@ -1,7 +1,7 @@
-//! Startup problems, and telling the desktop user about them.
+//! Records startup problems and notifies the desktop user.
 //!
-//! When the daemon can't start, it exits and systemd starts it again a few seconds later. The
-//! problem file counts those failed starts across the restarts.
+//! When the daemon fails to start, systemd restarts it a few seconds later. The problem file stores
+//! the number of failed starts across restarts.
 
 use std::num::NonZeroU32;
 use std::path::Path;
@@ -14,17 +14,16 @@ use super::desktop::Desktop;
 /// Why the daemon couldn't start, or had to stop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Problem {
-    /// The settings file can't be used. It holds what is wrong with the file.
+    /// The error from an invalid settings file.
     BadSettings(String),
-    /// The keyboard to grab isn't there. It holds the `device` setting.
+    /// The keyboard wasn't found. This contains the `device` setting.
     KeyboardNotFound(String),
-    /// Something else went wrong. It holds the error.
+    /// The error from any other problem.
     Failed(String),
 }
 
 impl Problem {
-    /// Tells one problem from another, so that the same problem coming back is counted and a
-    /// different one starts a new count.
+    /// Identifies the problem in the problem file. When the problem changes, the count starts over.
     fn key(&self) -> String {
         match self {
             Problem::BadSettings(what) => format!("settings:{what}"),
@@ -50,12 +49,12 @@ impl Problem {
 #[serde(default)]
 struct Record {
     key: String,
-    /// The number of failed starts in a row with this problem.
+    /// The number of consecutive failed starts with this problem.
     count: u32,
     notified: bool,
 }
 
-/// A problem file that can't be read is the same as no problem file.
+/// Reads the problem file. Returns `None` if it's missing or can't be read.
 fn load(file: &Path) -> Option<Record> {
     serde_json::from_str(&fs::read_to_string(file).ok()?).ok()
 }
@@ -67,10 +66,9 @@ fn save(file: &Path, record: &Record) -> io::Result<()> {
     fs::write(file, serde_json::to_string(record)?)
 }
 
-/// Records a failed start in `file`. Once the same problem has caused `report_after` failed starts
-/// in a row, the desktop user gets one notification about it, so a brief hiccup doesn't notify
-/// anyone. If the notification couldn't be shown, for example because nobody was logged in, the
-/// next failed start tries again.
+/// Records a failed start in `file`. After `report_after` consecutive failed starts with the same
+/// problem, it notifies the desktop user once. If the notification fails, the next failed start
+/// tries again.
 pub(crate) fn report(
     problem: &Problem,
     file: &Path,
@@ -95,11 +93,11 @@ pub(crate) fn report(
     }
 }
 
-/// Clears the problem in `file`. Call it once the daemon has run for a while. If the desktop user
-/// was told about the problem, they are told that it's over.
+/// Deletes the problem file. If the desktop user was notified about the problem, this sends a
+/// notification that the daemon is working again.
 pub(crate) fn recovered(file: &Path, desktop: &dyn Desktop) {
     let Some(record) = load(file) else { return };
-    // The file may be gone already, which is what this wants.
+    // Ignore the error. A leftover problem file does no harm.
     let _ = fs::remove_file(file);
     if record.notified {
         desktop.notify(

@@ -3,8 +3,8 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-/// A color the keyboard can have. It reads and prints as `RRGGBB` in uppercase hex, which is what
-/// the driver's color files hold.
+/// A keyboard color. It is parsed from and printed as `RRGGBB`, which is the format of the driver's
+/// color files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub(crate) struct Color {
@@ -25,12 +25,12 @@ impl Color {
         [self.red, self.green, self.blue]
     }
 
-    /// Blends two colors channel by channel. `fraction` = 0 gives `self`, and `fraction` = 1 gives
-    /// `other`.
+    /// Blends two colors channel by channel. `fraction` is the share of `other`, from 0 to 1.
     pub(crate) fn mix(self, other: Color, fraction: f64) -> Color {
         let blend = |from: u8, to: u8| {
             let (from, to) = (f64::from(from), f64::from(to));
-            // A float-to-integer cast drops the fraction, so adding 0.5 first rounds to the nearest.
+            // Casting a float to an integer truncates it, so add 0.5 to round to the nearest
+            // integer.
             #[expect(
                 clippy::cast_possible_truncation,
                 clippy::cast_sign_loss,
@@ -46,8 +46,7 @@ impl Color {
         )
     }
 
-    /// Whether `self` differs enough from `other` to be worth writing to the keyboard: some channel
-    /// differs by at least 1/`steps` of the brightest channel of either color, and by at least 1.
+    /// True if the colors are different enough to be worth a write to the keyboard.
     pub(crate) fn differs_visibly_from(self, other: Color, steps: u32) -> bool {
         let pairs = self.channels().into_iter().zip(other.channels());
         let brightest = pairs.clone().map(|(a, b)| a.max(b)).max().unwrap_or(0);
@@ -71,7 +70,7 @@ pub(crate) struct NotAColor(String);
 impl FromStr for Color {
     type Err = NotAColor;
 
-    /// Reads 6 hex digits, or 3 hex digits that are each doubled, so `F80` is `FF8800`. A leading
+    /// Parses 6 hex digits, or 3 hex digits that are each doubled, so `F80` is `FF8800`. A leading
     /// `#` and surrounding spaces are ignored.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let digits: Vec<u8> = text

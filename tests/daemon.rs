@@ -1,5 +1,5 @@
-//! Runs the real `kbd-rgb-daemon` binary as far as it gets without a keyboard to grab: checking
-//! its settings, and failing to start.
+//! Tests the real `kbd-rgb-daemon` binary. There is no keyboard to grab, so the tests only check
+//! the settings and failed starts.
 
 use std::fs;
 use std::path::PathBuf;
@@ -11,8 +11,8 @@ struct Settings {
 }
 
 impl Settings {
-    /// A settings file with `text`, after lines that keep the daemon's files inside the temporary
-    /// directory and name a keyboard that doesn't exist.
+    /// Creates a settings file that contains `text`. It also puts the daemon's files in the
+    /// temporary directory, and sets `device` to a keyboard that doesn't exist.
     fn new(text: &str) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let settings = Settings { directory };
@@ -45,7 +45,7 @@ impl Settings {
             .arg("--config")
             .arg(self.file())
             .args(arguments)
-            // Without this, the daemon would write its log lines in the journal's form.
+            // If this were set, the daemon would write its log lines in the journal's format.
             .env_remove("JOURNAL_STREAM")
             .output()
             .unwrap()

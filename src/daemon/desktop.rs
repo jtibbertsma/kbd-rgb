@@ -1,5 +1,5 @@
-//! The desktop session of the user who is logged in, where notifications and the color dialog
-//! appear. The daemon is root and the desktop belongs to that user, so it starts programs as them.
+//! The desktop session of the logged-in user, where notifications and the color dialog appear. The
+//! daemon runs as root, so it has to start programs as that user.
 
 use std::io::{self, Read};
 use std::process::{Command, ExitStatus, Stdio};
@@ -11,30 +11,30 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::{Pid, User};
 use wait_timeout::ChildExt;
 
-/// What the daemon shows the user outside the keyboard itself.
+/// Opens notifications and dialogs on the user's desktop.
 pub(crate) trait Desktop: Send + Sync {
-    /// Shows a desktop notification to the active session's user. Returns whether it was shown.
+    /// Sends a desktop notification. Returns true if the notification was sent.
     fn notify(&self, summary: &str, body: &str) -> bool;
 
-    /// Opens a box that shows `prompt` and asks for a line of text, which starts as `initial`.
-    /// It returns when the box closes.
+    /// Opens an input window that contains `prompt` and a text entry that starts with `initial`.
+    /// Returns when the window closes.
     fn ask(&self, prompt: &str, initial: &str, window: &Window) -> Answer;
 
-    /// Opens a box that shows `message` as an error, and returns whether the user closed it.
+    /// Opens an error window that contains `message`. Returns true if the user closed it.
     fn show_error(&self, message: &str, window: &Window) -> bool;
 }
 
-/// How a box that asks for text was closed.
+/// The result of an input window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Answer {
     Text(String),
     Cancelled,
-    /// The box couldn't be shown, or something other than the user closed it.
+    /// The window couldn't be opened, or it was closed by something other than the user.
     Failed,
 }
 
-/// The box that a dialog has on screen. The dialog's thread opens boxes through it, and the
-/// dialog's handle closes it from another thread.
+/// The window that a dialog has open. The dialog's thread opens the window, and the dialog's handle
+/// can close it from another thread.
 #[derive(Debug, Default)]
 pub(crate) struct Window {
     state: Mutex<WindowState>,
@@ -43,8 +43,8 @@ pub(crate) struct Window {
 #[derive(Debug, Default)]
 struct WindowState {
     closed: bool,
-    /// The process of the box that is on screen now. While this is set, the process hasn't been
-    /// waited for, so its ID still belongs to it and is safe to send a signal to.
+    /// The process of the open window. This is cleared before the process is reaped, so the process
+    /// ID can't have been reused, and it's safe to send it a signal.
     process: Option<Pid>,
 }
 
@@ -55,18 +55,18 @@ struct Finished {
 }
 
 impl Window {
-    /// The lock is only held for a few lines that can't panic, so a poisoned lock still holds a
-    /// state that makes sense.
+    /// Locks the state. A poisoned lock is ignored, because the lock is only held for short
+    /// sections that can't panic.
     fn state(&self) -> MutexGuard<'_, WindowState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Closes the box that is on screen, and stops any more boxes from opening.
+    /// Closes the open window, and prevents the dialog from opening another one.
     pub(crate) fn close(&self) {
         let mut state = self.state();
         state.closed = true;
         if let Some(process) = state.process {
-            // The process may have exited already, which needs no action.
+            // Ignore the error, because the process may have already exited.
             let _ = kill(process, Signal::SIGTERM);
         }
     }
@@ -75,8 +75,8 @@ impl Window {
         self.state().closed
     }
 
-    /// Runs `command` as the window's box and waits for it to exit. Returns `None` if the window
-    /// was closed before the box could open.
+    /// Runs `command`, which opens a window, and waits for it to exit. Returns `None` if
+    /// [`Window::close`] was already called.
     fn run(&self, command: &mut Command) -> io::Result<Option<Finished>> {
         let mut child = {
             let mut state = self.state();
@@ -91,9 +91,9 @@ impl Window {
             state.process = i32::try_from(child.id()).ok().map(Pid::from_raw);
             child
         };
-        // Reading to the end waits for the process to exit without collecting its exit status, so
-        // its ID stays its own until `process` has been cleared below. The two streams are read
-        // at the same time, so that the process can't block on one while this waits on the other.
+        // Read the output and clear `process` before calling `wait`, because `wait` frees the
+        // process ID, and `close` could then send a signal to an unrelated process. Both streams
+        // are read at the same time, so that the process can't block on a full pipe.
         let (mut stdout, mut stderr) = (String::new(), String::new());
         let (out, err) = (child.stdout.take(), child.stderr.take());
         thread::scope(|scope| {
@@ -111,13 +111,12 @@ impl Window {
     }
 }
 
-/// The desktop session that is active on the machine's seat.
+/// The active desktop session.
 #[derive(Debug, Default)]
 pub(crate) struct Session;
 
 impl Session {
-    /// The command that runs `program` as the session's user in their session, or `None` if
-    /// nobody is logged in.
+    /// A command that runs `program` as the session's user, or `None` if nobody is logged in.
     fn command(program: &str, arguments: &[String]) -> Option<Command> {
         let Some(user) = session_user(&loginctl, |name| User::from_name(name).ok().flatten())
         else {
@@ -135,7 +134,7 @@ impl Session {
         let mut command = Session::command("zenity", arguments)?;
         match window.run(&mut command) {
             Ok(Some(finished)) => {
-                // 1 means that the user cancelled or closed the box.
+                // Exit status 1 means that the user cancelled or closed the window.
                 if !matches!(finished.status.code(), Some(0 | 1)) && !window.is_closed() {
                     let stderr = finished.stderr.trim();
                     log::warn!("zenity failed ({}): {stderr}", finished.status);
@@ -182,7 +181,7 @@ impl Desktop for Session {
     }
 }
 
-/// Runs `command` and returns what it printed, or `None` if it failed or took longer than
+/// Runs `command` and returns its output. Returns `None` if the command failed or took longer than
 /// `timeout`.
 fn run_within(command: &mut Command, timeout: Duration) -> io::Result<Option<String>> {
     let mut child = command
@@ -202,7 +201,7 @@ fn run_within(command: &mut Command, timeout: Duration) -> io::Result<Option<Str
     Ok(status.success().then_some(printed))
 }
 
-/// Asks `loginctl` for one value, and returns it without the newline.
+/// Runs `loginctl` to get one value, and returns it without the newline.
 fn loginctl(arguments: &[&str]) -> Option<String> {
     let mut command = Command::new("loginctl");
     command.args(arguments).arg("--value");
@@ -210,9 +209,8 @@ fn loginctl(arguments: &[&str]) -> Option<String> {
     Some(printed.trim().to_owned())
 }
 
-/// The user of the session that is active on seat0. `loginctl` runs `loginctl` with the given
-/// arguments, and `lookup` finds a user by name. Both are arguments so that tests can stand in
-/// for them.
+/// The user of the active session on seat0. `loginctl` and `lookup` are parameters so that tests
+/// can replace them.
 fn session_user(
     loginctl: &dyn Fn(&[&str]) -> Option<String>,
     lookup: impl Fn(&str) -> Option<User>,
@@ -225,8 +223,7 @@ fn session_user(
     lookup(&name)
 }
 
-/// The name of the session's Wayland socket in `runtime`, which is the user's `/run/user`
-/// directory.
+/// The name of the session's Wayland socket. `runtime` is the user's directory in `/run/user`.
 fn wayland_display(runtime: &str) -> Option<String> {
     let pattern = format!("{}/wayland-*", glob::Pattern::escape(runtime));
     let mut sockets: Vec<String> = glob::glob(&pattern)
@@ -239,9 +236,8 @@ fn wayland_display(runtime: &str) -> Option<String> {
     sockets.into_iter().next()
 }
 
-/// The arguments to `runuser` that run a program as `user` in `user`'s desktop session. The
-/// program gets an empty environment plus the variables for reaching that session's Wayland
-/// display and D-Bus.
+/// The `runuser` arguments that run a program as `user`. The daemon's environment variables are
+/// replaced with the ones that connect the program to the user's desktop session.
 fn as_user(user: &User, wayland_display: Option<&str>) -> Vec<String> {
     let runtime = format!("/run/user/{}", user.uid);
     let mut arguments: Vec<String> = ["-u", &user.name, "--", "env", "-i"]
@@ -253,7 +249,7 @@ fn as_user(user: &User, wayland_display: Option<&str>) -> Vec<String> {
         format!("HOME={}", user.dir.display()),
         format!("USER={}", user.name),
         "PATH=/usr/bin:/bin".to_owned(),
-        // Without a UTF-8 locale, zenity rejects arguments that aren't ASCII.
+        // zenity rejects non-ASCII arguments unless the locale is UTF-8.
         "LANG=C.UTF-8".to_owned(),
     ]);
     arguments.extend(wayland_display.map(|display| format!("WAYLAND_DISPLAY={display}")));
@@ -271,7 +267,7 @@ fn notify_arguments(summary: &str, body: &str) -> Vec<String> {
         "/org/freedesktop/Notifications",
         "--method",
         "org.freedesktop.Notifications.Notify",
-        // After "--", the -1 at the end isn't taken for an option.
+        // Without the "--", the -1 at the end would be parsed as an option.
         "--",
         "'kbd-rgb'",
         "0",
@@ -296,8 +292,8 @@ fn entry_arguments(prompt: &str, initial: &str) -> Vec<String> {
     ]
 }
 
-/// zenity reads the text of an error box as Pango markup, so the characters that mean something
-/// in markup are escaped.
+/// The zenity arguments for an error window. The message is escaped, because zenity parses it as
+/// Pango markup.
 fn error_arguments(message: &str) -> Vec<String> {
     let escaped = message
         .replace('&', "&amp;")

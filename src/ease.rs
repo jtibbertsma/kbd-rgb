@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::seconds::{format_decimal, parse_decimal};
 
-/// How a fade speeds up and slows down. It holds the two control points (`x1`, `y1`) and
-/// (`x2`, `y2`) of a cubic bezier from (0, 0) to (1, 1), as in CSS. Each coordinate is from 0 to 1.
+/// The easing curve of a fade. Like CSS `cubic-bezier()`, it is a cubic bezier from (0, 0) to (1,
+/// 1) with the control points (`x1`, `y1`) and (`x2`, `y2`). Each coordinate is from 0 to 1.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub(crate) struct Ease {
@@ -23,7 +23,7 @@ impl Ease {
     pub(crate) const EASE_OUT: Ease = Ease::at_points(0.0, 0.0, 0.58, 1.0);
     pub(crate) const EASE_IN_OUT: Ease = Ease::at_points(0.42, 0.0, 0.58, 1.0);
 
-    /// The named curves from CSS, with the same control points.
+    /// The named curves from CSS.
     const NAMED: [(&'static str, Ease); 5] = [
         ("linear", Ease::LINEAR),
         ("ease", Ease::EASE),
@@ -44,8 +44,8 @@ impl Ease {
             .then_some(Ease::at_points(x1, y1, x2, y2))
     }
 
-    /// Maps how far through its time a fade is (`x`, from 0 to 1) to how far between its colors it
-    /// is, like CSS `cubic-bezier()`.
+    /// The progress of the color change when the fraction `x` of the fade's time has passed. `x`
+    /// and the result are both from 0 to 1.
     pub(crate) fn at(self, x: f64) -> f64 {
         #[expect(
             clippy::float_cmp,
@@ -54,7 +54,8 @@ impl Ease {
         if self.x1 == self.y1 && self.x2 == self.y2 {
             return x;
         }
-        // x grows with t, because x1 and x2 are from 0 to 1, so bisect for the t that gives x.
+        // x increases with t, because x1 and x2 are from 0 to 1. Use bisection to find the t that
+        // corresponds to x.
         let (mut low, mut high) = (0.0, 1.0);
         for _ in 0..30 {
             let t = f64::midpoint(low, high);
@@ -68,13 +69,14 @@ impl Ease {
     }
 }
 
-/// One coordinate of a cubic bezier whose end points are 0 and 1, with control points `a` and `b`.
+/// One coordinate of a cubic bezier at `t`. The end points are 0 and 1, and the control points are
+/// `a` and `b`.
 fn bezier(a: f64, b: f64, t: f64) -> f64 {
     3.0 * (1.0 - t).powi(2) * t * a + 3.0 * (1.0 - t) * t * t * b + t.powi(3)
 }
 
 impl fmt::Display for Ease {
-    /// Prints the curve's name if it has one, and its four coordinates otherwise.
+    /// Prints the curve's name if it has one. Otherwise, it prints the four coordinates.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some((name, _)) = Ease::NAMED.iter().find(|(_, named)| named == self) {
             return f.write_str(name);
@@ -94,7 +96,7 @@ pub(crate) struct NotAnEase(String);
 impl FromStr for Ease {
     type Err = NotAnEase;
 
-    /// Reads a curve's name in any case, or `X1,Y1,X2,Y2`.
+    /// Parses the name of a curve in any case, or `X1,Y1,X2,Y2`.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let name = text.to_lowercase();
         if let Some((_, named)) = Ease::NAMED.iter().find(|(named, _)| *named == name) {

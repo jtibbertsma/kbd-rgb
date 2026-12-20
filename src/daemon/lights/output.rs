@@ -6,23 +6,21 @@ use crate::color::Color;
 use crate::leds::LedWriter;
 use crate::zone::{PerZone, Zone};
 
-/// Writes zone colors through a [`LedWriter`]. A color that a change asked for is written at once.
-/// The colors of a fade are written in batches, spaced out by [`Frames`]. It knows nothing about
-/// scenes or effects. It is told which zones are fading, and it asks for their colors.
+/// Writes zone colors through a [`LedWriter`]. The colors of a change are written immediately. The
+/// colors of a fade are written in batches that [`Frames`] schedules.
 ///
-/// The driver writes each zone's color to the light bar too, so the bar has the color of the zone
-/// that was written last. To keep the bar from jumping between the zones' colors, every group of
-/// writes ends with the zone that the bar follows, which the caller chooses.
+/// System76's driver sets the light bar to the color of the last zone that was written, so every
+/// group of writes ends with the zone that `Lights::bar_zone` chose.
 #[derive(Debug)]
 pub(crate) struct Output<W> {
     leds: W,
     /// The last color written to each zone.
     written: PerZone<Option<Color>>,
-    /// The zone that was written last, which is the one whose color the light bar has.
+    /// The last zone that was written.
     last: Option<Zone>,
     frames: Frames,
-    /// A fading color is written again only once a channel has moved 1/`visible_step` of the
-    /// brightest channel. Each write costs the kernel a few dozen ACPI interrupts.
+    /// Controls how much a fading color has to change before it's written. Each write causes a few
+    /// dozen ACPI interrupts.
     visible_step: u32,
 }
 
@@ -37,8 +35,7 @@ impl<W: LedWriter> Output<W> {
         }
     }
 
-    /// Writes `color` to `zone`, even if it is the color that was written there last. Another
-    /// program may have written a different one since.
+    /// Always writes `color`, because another program may have changed the zone's color.
     pub(crate) fn draw(&mut self, zone: Zone, color: Color, now: Instant) {
         match self.leds.write(zone, color) {
             Ok(()) => {
@@ -50,17 +47,16 @@ impl<W: LedWriter> Output<W> {
         }
     }
 
-    /// Writes `color` to `zone`, unless it is the color that was written there last.
+    /// Writes `color` if it's different from the last color written to `zone`.
     pub(crate) fn show(&mut self, zone: Zone, color: Color, now: Instant) {
         if self.written[zone] != Some(color) {
             self.draw(zone, color, now);
         }
     }
 
-    /// Draws the next frame of the fades at `now`, if it has been long enough since the last one.
-    /// It asks `color_of` for the color of each zone in `fading`, and writes the colors that look
-    /// different from the last ones written there. Then, whether or not it drew a frame, it writes
-    /// `bar` if another zone was written last.
+    /// Updates the colors of the zones in `fading`. A zone is only written if enough time has
+    /// passed since the last frame, and its color looks different from the last one written. `bar`
+    /// is also written if another zone was written last.
     pub(crate) fn frame(
         &mut self,
         fading: &[Zone],
@@ -81,16 +77,15 @@ impl<W: LedWriter> Output<W> {
             }
         }
         if let Some(bar) = bar
-            && self.end_on(bar, color_of(bar), now)
+            && self.update_light_bar(bar, color_of(bar), now)
         {
             writes += 1;
         }
         self.frames.leave_gap(writes, now);
     }
 
-    /// Writes `color` to `bar`, unless `bar` is the zone that was written last. Returns whether it
-    /// wrote anything or tried to.
-    pub(crate) fn end_on(&mut self, bar: Zone, color: Color, now: Instant) -> bool {
+    /// Writes `color` to `bar` if another zone was written last. Returns true if it tried to write.
+    pub(crate) fn update_light_bar(&mut self, bar: Zone, color: Color, now: Instant) -> bool {
         let needed = self.last != Some(bar);
         if needed {
             self.draw(bar, color, now);
@@ -98,8 +93,7 @@ impl<W: LedWriter> Output<W> {
         needed
     }
 
-    /// Works out when the next frame is due, given the zones in `fading`. Call it after a change
-    /// and after a frame.
+    /// Schedules the next frame for the zones in `fading`.
     pub(crate) fn schedule(&mut self, fading: &[Zone], now: Instant) {
         self.frames.schedule(!fading.is_empty(), now);
     }
@@ -110,7 +104,7 @@ impl<W: LedWriter> Output<W> {
     }
 }
 
-/// `zones` with `bar` moved to the end, if it's one of them.
+/// Moves `bar` to the end of `zones`, if `zones` contains it.
 pub(crate) fn bar_last(zones: &[Zone], bar: Option<Zone>) -> Vec<Zone> {
     let mut zones = zones.to_vec();
     zones.sort_by_key(|&zone| Some(zone) == bar);
@@ -177,7 +171,8 @@ mod tests {
 
     const FRAME: Duration = Duration::from_millis(100);
 
-    /// An output that has written white to every zone at `start`, with `last` written last.
+    /// An output that wrote white to every zone at `start`, and wrote to `last` after the other
+    /// zones.
     fn white_output(leds: &FakeLeds, last: Zone, start: Instant) -> Output<FakeLeds> {
         let mut output = output(leds);
         for zone in bar_last(&Zone::ALL, Some(last)) {
@@ -275,12 +270,12 @@ mod tests {
     }
 
     #[test]
-    fn end_on_writes_the_bar_zone_only_if_another_zone_was_written_last() {
+    fn update_light_bar_writes_the_bar_zone_only_if_another_zone_was_written_last() {
         let leds = FakeLeds::default();
         let now = Instant::now();
         let mut output = white_output(&leds, Extra, now);
-        assert!(output.end_on(Left, Color::WHITE, now));
-        assert!(!output.end_on(Left, Color::WHITE, now));
+        assert!(output.update_light_bar(Left, Color::WHITE, now));
+        assert!(!output.update_light_bar(Left, Color::WHITE, now));
         assert_eq!(leds.take(), [(Left, Color::WHITE)]);
     }
 
@@ -292,7 +287,7 @@ mod tests {
         leds.fail(true);
         output.draw(Left, Color::BLACK, now);
         leds.fail(false);
-        assert!(!output.end_on(Extra, Color::WHITE, now));
+        assert!(!output.update_light_bar(Extra, Color::WHITE, now));
     }
 
     #[test]

@@ -9,9 +9,8 @@ use super::lights::{Command, LightsHandle};
 use crate::text;
 use crate::zone::Target;
 
-/// An open color dialog. Dropping the handle closes the dialog, so storing the handle of a new
-/// dialog in place of an old one closes the old one. The old one may be hidden behind other
-/// windows, and only one dialog should be open at a time.
+/// An open color dialog. Dropping it closes the dialog. Only one dialog should be open at a time,
+/// because an older one could be hidden behind other windows.
 #[derive(Debug)]
 pub(crate) struct DialogHandle {
     window: Arc<Window>,
@@ -23,8 +22,8 @@ impl Drop for DialogHandle {
     }
 }
 
-/// Opens the color dialog for `target` in a `dialog` thread of its own, which waits for the user
-/// and sends what they typed to the lights.
+/// Opens the color dialog for `target` on a new thread named `dialog`. The thread waits for the
+/// user's input and sends the action to the `lights` thread.
 pub(crate) fn open(
     target: Target,
     lights: LightsHandle,
@@ -41,8 +40,8 @@ pub(crate) fn open(
     Ok(handle)
 }
 
-/// Asks the user for a color or effect for `target`, and runs it. Text that can't be read is
-/// answered with the reason, and the user gets to correct what they typed.
+/// Asks the user for a color or effect for `target`, and applies it. If the text is invalid, it
+/// shows an error and asks again.
 fn ask(
     target: Target,
     lights: &LightsHandle,
@@ -55,7 +54,7 @@ fn ask(
         Target::Zone(zone) => format!("the {zone} zone"),
     };
     let prompt = format!("Color or effect for {label}:\n\n{}", palette_text(palette));
-    // The dialog for the whole keyboard starts from the left zone's setting.
+    // The dialog for the whole keyboard initially contains the left zone's setting.
     let Some(zone) = target.zones().next() else {
         return;
     };
@@ -107,7 +106,7 @@ mod tests {
     use crate::testing::{FakeDesktop, FakeLeds, actions};
     use crate::zone::Zone::{Left, Right};
 
-    /// A lights thread, and a fake desktop whose boxes are answered from a script.
+    /// A `lights` thread, and a fake desktop with scripted answers.
     struct Fixture {
         lights: LightsHandle,
         desktop: Arc<FakeDesktop>,
@@ -139,7 +138,7 @@ mod tests {
             });
         }
 
-        /// Runs the dialog for `target` to its end, on this thread.
+        /// Runs the dialog for `target` on this thread until it closes.
         fn ask(&self, target: impl Into<Target>) {
             let palette = Config::default().palette;
             ask(
@@ -227,7 +226,7 @@ mod tests {
         let prompt = &fixture.desktop.prompts()[0];
         assert!(prompt.starts_with("Color or effect for the right zone:\n\n0\tFFFFFF\twhite\n"));
         assert!(prompt.ends_with("\n9\tFF00AA\tpink"));
-        // Outside a UTF-8 locale, zenity rejects text that isn't ASCII.
+        // zenity rejects non-ASCII text unless the locale is UTF-8.
         assert!(prompt.is_ascii());
     }
 

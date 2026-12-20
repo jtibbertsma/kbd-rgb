@@ -1,4 +1,4 @@
-//! Working out a zone's color at a point in time, for effects, transitions, and caps lock.
+//! Computes the color of a zone at a given time, for effects, transitions, and caps lock.
 
 use std::time::{Duration, Instant};
 
@@ -8,9 +8,8 @@ use crate::ease::Ease;
 use crate::setting::{Effect, Pattern};
 use crate::zone::Zone;
 
-/// The color after `steps` fades through `count` colors that loop back to the first. `color(i)` is
-/// color `i`, and `curve(i)` is the curve for fading into it. For example, 1.5 steps is halfway
-/// between the second color and the third.
+/// The color after `steps` fades through a loop of `count` colors. `curve(i)` is the curve of the
+/// fade into color `i`. For example, 1.5 steps is halfway between the second and third colors.
 fn blend(
     count: usize,
     color: impl Fn(usize) -> Color,
@@ -28,14 +27,13 @@ fn blend(
     color(here).mix(color(next), curve(next).at(steps - whole))
 }
 
-/// How many times `period` fits in `time`, with the fraction.
+/// The number of fades in `time` if each one lasts for `period`. The fractional part is the
+/// progress of the current fade.
 fn steps(time: Duration, period: Duration) -> f64 {
     time.as_secs_f64() / period.as_secs_f64()
 }
 
-/// The color that `effect` gives `zone` once it has run for `elapsed`. Every effect counts from
-/// the same moment, so effects with the same colors and period stay in step, however far apart
-/// they were started.
+/// The color of `zone` while it has `effect`. `elapsed` is the time since `State::epoch`.
 pub(super) fn effect_color(
     effect: &Effect,
     zone: Zone,
@@ -50,7 +48,6 @@ pub(super) fn effect_color(
         }
         Pattern::Rainbow { ease } => {
             let colors = &settings.rainbow.colors;
-            // A zone's place in `Zone::ALL` is at most 3, so the cast is exact.
             #[expect(clippy::cast_precision_loss, reason = "the index is at most 3")]
             let offset = zone.index() as f64 * settings.rainbow.lag;
             blend(colors.len(), |i| colors[i], |_| *ease, steps + offset)
@@ -62,7 +59,6 @@ pub(super) fn effect_color(
     }
 }
 
-/// The left zone's color once caps lock has been on for `elapsed`.
 pub(super) fn caps_color(settings: &CapsLock, elapsed: Duration) -> Color {
     let colors = &settings.colors;
     blend(
@@ -73,7 +69,7 @@ pub(super) fn caps_color(settings: &CapsLock, elapsed: Duration) -> Color {
     )
 }
 
-/// A one-time fade from the color a zone had to its new color.
+/// A single fade from a zone's previous color to its new color.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Transition {
     pub(super) from: Color,
@@ -238,8 +234,8 @@ mod tests {
         assert!(red > 500, "red in {red} of 1000 samples");
     }
 
-    /// The left zone gets a new color once per frame. Wherever the frames fall, at least two of
-    /// them have to land in the white part for the flash to be seen.
+    /// The left zone gets one new color per frame. At least two frames must be in the white part of
+    /// the fade for the flash to be visible, regardless of when the frames start.
     #[test]
     fn caps_lock_flashes_white_for_at_least_2_frames_however_the_frames_line_up() {
         let settings = CapsLock::default();

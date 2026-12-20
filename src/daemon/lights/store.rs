@@ -1,5 +1,3 @@
-//! The state file, which saves the scene so that it comes back after a restart.
-
 use std::path::PathBuf;
 use std::{fs, io};
 
@@ -11,7 +9,8 @@ use crate::color::Color;
 use crate::setting::Setting;
 use crate::zone::Zone;
 
-/// The state file. It holds each zone's setting under the zone's name.
+/// The state file, which stores the scene across restarts. It contains each zone's setting under
+/// the zone's name.
 #[derive(Debug)]
 pub(crate) struct Store {
     path: PathBuf,
@@ -22,10 +21,10 @@ impl Store {
         Store { path: path.into() }
     }
 
-    /// Reads the saved scene. A zone that the file doesn't have, or has in a form that can't be
-    /// read, gets `white`.
-    pub(crate) fn load(&self, white: Color) -> Scene {
-        let mut scene = Scene::filled(&Setting::Color(white));
+    /// Reads the saved scene. A zone is set to `default_color` if it is missing from the file or
+    /// its setting is invalid.
+    pub(crate) fn load(&self, default_color: Color) -> Scene {
+        let mut scene = Scene::filled(&Setting::Color(default_color));
         let saved: Value =
             match fs::read_to_string(&self.path).map(|text| serde_json::from_str(&text)) {
                 Ok(Ok(saved)) => saved,
@@ -36,7 +35,6 @@ impl Store {
                 Err(_) => return scene,
             };
         for zone in Zone::ALL {
-            // Each zone is read on its own, so one that can't be read doesn't lose the others.
             if let Some(setting) = saved
                 .get(zone.name())
                 .and_then(|setting| Setting::deserialize(setting).ok())
@@ -47,6 +45,7 @@ impl Store {
         scene
     }
 
+    /// Writes `scene` to the state file atomically.
     pub(crate) fn save(&self, scene: &Scene) -> io::Result<()> {
         let mut saved = Map::new();
         for (zone, setting) in scene.iter() {
@@ -56,8 +55,6 @@ impl Store {
         if let Some(directory) = self.path.parent() {
             fs::create_dir_all(directory)?;
         }
-        // Writing a new file and renaming it over the old one means that the state file is never
-        // half written.
         let mut temporary = self.path.clone().into_os_string();
         temporary.push(".tmp");
         fs::write(&temporary, Value::Object(saved).to_string())?;
@@ -74,7 +71,7 @@ mod tests {
     use crate::testing::Rig;
 
     struct Saved {
-        // Dropping the directory deletes it, so it lives as long as the store.
+        // The directory is deleted when this is dropped, so it must live as long as the store.
         _directory: tempfile::TempDir,
         store: Store,
     }
@@ -104,7 +101,7 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&self.store.path).unwrap()).unwrap()
         }
 
-        /// What each zone is set to after loading, as the color dialog writes it.
+        /// Loads the scene, and returns each zone's setting in the color dialog's syntax.
         fn load(&self) -> [String; 4] {
             let scene = self.store.load(Color::WHITE);
             Zone::ALL.map(|zone| crate::text::describe(&scene[zone]))

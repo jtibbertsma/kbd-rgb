@@ -1,4 +1,4 @@
-//! What each zone is set to, and the color it should have at a given time.
+//! Stores the setting of each zone, and computes the zone's color at a given time.
 
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
@@ -11,11 +11,11 @@ use crate::daemon::config::{CapsLock, Effects};
 use crate::setting::{Effect, Pattern, Period, Setting};
 use crate::zone::{PerZone, Zone};
 
-/// What each zone is set to. Saving, undo and redo all work on scenes. Transitions and timed
-/// effects aren't part of one, so they're never saved.
+/// The setting of each zone. Transitions and timed effects aren't part of a scene, so they are
+/// never saved.
 pub(crate) type Scene = PerZone<Setting>;
 
-/// Something that covers a zone's setting for a while and ends on its own.
+/// A transition or timed effect that temporarily overrides a zone's setting.
 #[derive(Debug, Clone, PartialEq)]
 enum Overlay {
     Transition(Transition),
@@ -31,29 +31,27 @@ impl Overlay {
     }
 }
 
-/// What a change to the state affected, which is what the caller has to act on.
+/// The result of a change to the state.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Changed {
-    /// The zones whose color may be different now.
+    /// The zones that the change was applied to, even if their color is still the same.
     pub(crate) zones: Vec<Zone>,
-    /// Whether the scene is different, so that the state file needs saving.
+    /// This is true if the scene changed and the state file needs to be saved.
     pub(crate) scene: bool,
 }
 
-/// Everything that decides the keyboard's colors: the scene, the overlays on top of it, caps lock
-/// over everything while it's on, and the undo history. It writes no files and reads no clock.
-/// Every method that depends on the time takes the time as an argument.
+/// The state that determines the keyboard's colors: the scene, the overlays, caps lock, and the
+/// undo history. The caller passes the current time to every method that depends on it.
 #[derive(Debug)]
 pub(crate) struct State {
     caps_settings: CapsLock,
     effects: Effects,
-    /// The color of every zone when there is nothing left to undo.
-    white: Color,
-    /// The moment that every effect counts from.
+    default_color: Color,
+    /// The time that every effect is measured from, so that matching effects stay synchronized.
     epoch: Instant,
     scene: Scene,
     overlays: PerZone<Option<Overlay>>,
-    /// When caps lock was turned on, if it's on.
+    /// When caps lock was turned on, or `None` if it's off.
     caps_since: Option<Instant>,
     history: History,
 }
@@ -62,7 +60,7 @@ impl State {
     pub(crate) fn new(
         scene: Scene,
         epoch: Instant,
-        white: Color,
+        default_color: Color,
         undo_depth: NonZeroUsize,
         caps_settings: CapsLock,
         effects: Effects,
@@ -70,7 +68,7 @@ impl State {
         State {
             caps_settings,
             effects,
-            white,
+            default_color,
             epoch,
             scene,
             overlays: PerZone::from_fn(|_| None),
@@ -79,7 +77,7 @@ impl State {
         }
     }
 
-    // What each zone has
+    // Reading the state
 
     pub(crate) fn scene(&self) -> &Scene {
         &self.scene
@@ -103,7 +101,7 @@ impl State {
         }
     }
 
-    /// The color that `zone`'s setting gives at `now`, ignoring overlays and caps lock.
+    /// The color of `zone`'s setting at `now`, ignoring overlays and caps lock.
     pub(crate) fn scene_color_at(&self, zone: Zone, now: Instant) -> Color {
         match &self.scene[zone] {
             Setting::Color(color) => *color,
@@ -120,7 +118,7 @@ impl State {
         )
     }
 
-    /// The zones whose color changes as time passes.
+    /// The zones that are fading because of a transition, an effect, or caps lock.
     pub(crate) fn fading(&self) -> Vec<Zone> {
         if self.caps_since.is_some() {
             return vec![Zone::Left];
@@ -131,10 +129,8 @@ impl State {
         Zone::ALL.into_iter().filter(fades).collect()
     }
 
-    /// The zone that the light bar follows while any zone is fading: the most central zone with an
-    /// effect, or else the most central zone in a transition. Effects come first so that the bar
-    /// doesn't leave an effect for a transition that is soon over. While caps lock is on, it's the
-    /// left zone, which is the only one that fades.
+    /// The zone that the light bar should match during a fade. This is the most central zone that
+    /// is fading, but effects have priority over transitions, because transitions end soon.
     pub(crate) fn bar_zone(&self) -> Option<Zone> {
         if self.caps_since.is_some() {
             return Some(Zone::Left);
@@ -153,8 +149,8 @@ impl State {
             .or_else(|| zones.find(in_transition))
     }
 
-    /// What `zone` is set to now. For a zone in a transition, it's the color that the transition
-    /// ends on. For a zone with a timed effect, it's that effect.
+    /// The current setting of `zone`. If the zone has a timed effect, this is that effect instead
+    /// of the zone's setting in the scene.
     pub(crate) fn setting(&self, zone: Zone) -> Setting {
         match &self.overlays[zone] {
             Some(Overlay::Timed { effect, .. }) => Setting::Effect(effect.clone()),
@@ -162,7 +158,7 @@ impl State {
         }
     }
 
-    /// How long `zone`'s timed effect has left, if it has one.
+    /// The time left in `zone`'s timed effect, or `None` if it doesn't have one.
     pub(crate) fn time_left(&self, zone: Zone, now: Instant) -> Option<Duration> {
         match &self.overlays[zone] {
             Some(Overlay::Timed { until, .. }) => Some(until.saturating_duration_since(now)),
@@ -174,10 +170,10 @@ impl State {
         &self.history
     }
 
-    // Changes
+    // Changing the state
 
-    /// Runs `actions`. With `new_step`, the scene as it is before them is saved for undo. Without
-    /// it, they belong to the undo step of the actions before them.
+    /// Runs `actions`. If `new_step` is true, the current scene is saved for undo first. Otherwise,
+    /// the actions are added to the previous undo step.
     pub(crate) fn run(&mut self, actions: &[Action], new_step: bool, now: Instant) -> Changed {
         if new_step {
             self.history.remember(&self.scene);
@@ -194,7 +190,7 @@ impl State {
         changed
     }
 
-    /// Applies `change` to `zone`, and returns whether that changed the scene.
+    /// Applies `change` to `zone`. Returns true if the scene changed.
     fn apply(&mut self, zone: Zone, change: &Change, now: Instant) -> bool {
         match change {
             Change::Color { color, fade, curve } => {
@@ -242,8 +238,8 @@ impl State {
         }
     }
 
-    /// Ends the transitions and timed effects whose time is up at `now`. The zone of a timed
-    /// effect is set to the color the effect had when its time was up.
+    /// Ends the transitions and timed effects that have expired at `now`. A zone whose timed effect
+    /// expired is set to the effect's final color.
     pub(crate) fn expire(&mut self, now: Instant) -> Changed {
         let mut ended = Vec::new();
         for zone in Zone::ALL {
@@ -278,16 +274,15 @@ impl State {
 
     // Undo and redo
 
-    /// Goes back to the scene before the last undo step. With nothing left to undo, the whole
-    /// keyboard turns white.
+    /// Restores the scene from before the last undo step. If there is nothing left to undo, every
+    /// zone is set to the default color.
     pub(crate) fn undo(&mut self) -> Changed {
-        let oldest = Scene::filled(&Setting::Color(self.white));
+        let oldest = Scene::filled(&Setting::Color(self.default_color));
         let scene = self.history.undo(&self.scene, oldest);
         self.restore(scene)
     }
 
-    /// Goes forward again to the scene that the last undo left, or returns `None` when there is
-    /// nothing to redo.
+    /// Restores the scene that was last undone. Returns `None` if there is nothing to redo.
     pub(crate) fn redo(&mut self) -> Option<Changed> {
         let scene = self.history.redo(&self.scene)?;
         Some(self.restore(scene))
@@ -563,7 +558,7 @@ mod tests {
             }
         );
         assert_eq!(rig.state.fading(), []);
-        // After 3 periods, a pulse is on its dim color.
+        // After 3 periods, the color of the pulse is its dim copy.
         let dim = mix("000000", "00FF88", 0.08);
         assert_eq!(rig.color(Extra), dim);
         assert_eq!(rig.state.scene()[Extra], Setting::Color(color(&dim)));

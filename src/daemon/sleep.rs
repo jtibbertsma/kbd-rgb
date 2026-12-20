@@ -1,12 +1,12 @@
-//! Learning from logind that the system is about to sleep, and that it has woken up.
+//! Receives signals from logind before the system sleeps and after it wakes up.
 //!
-//! The kernel freezes the daemon while the system sleeps. If the daemon still had the keyboard
-//! grabbed then, Alt+SysRq would do nothing when a suspend hangs. So the main loop releases the
-//! keyboard before the system sleeps, and grabs it again afterwards.
+//! The main loop releases the keyboard before the system sleeps, and grabs it again afterwards. The
+//! kernel freezes the daemon while the system sleeps. If the keyboard were still grabbed, Alt+SysRq
+//! wouldn't work when a suspend hangs.
 //!
-//! One thread, named `sleep`, talks to logind over D-Bus, and passes what it learns to the main
-//! loop through a [`Watch`]. The main loop never waits for this thread, so a D-Bus call that hangs
-//! or fails can't stall typing.
+//! The `sleep` thread communicates with logind over D-Bus, and sends news to the main loop through
+//! a [`Watcher`]. The main loop never waits for this thread, so a slow or failed D-Bus call can't
+//! block typing.
 
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -18,21 +18,21 @@ use std::time::Duration;
 use futures_lite::StreamExt;
 use zbus::connection::Builder;
 
-/// How long the thread waits before it connects to D-Bus again after a problem.
+/// The time that the thread waits before it reconnects to D-Bus after a problem.
 pub(crate) const RETRY: Duration = Duration::from_secs(5);
 
-/// How long logind gets to answer a call.
+/// The time that logind has to answer a call.
 const CALL_TIMEOUT: Duration = Duration::from_secs(25);
 
 #[derive(Debug)]
 pub(crate) enum News {
-    /// The system is about to sleep. Dropping the lock lets it.
+    /// The system is about to sleep. Sleep is delayed until the lock is dropped.
     Sleep(Option<DelayLock>),
-    /// The system has woken up, or the thread can no longer tell whether it is about to sleep.
+    /// The system has woken up, or the thread can no longer detect whether it's about to sleep.
     Wake,
 }
 
-/// logind's delay inhibitor lock. logind puts off sleeping until this is dropped, for up to
+/// A delay inhibitor lock from logind. logind delays sleep until this lock is dropped, for up to
 /// `InhibitDelayMaxSec` (5 seconds by default).
 #[derive(Debug)]
 pub(crate) struct DelayLock {
@@ -45,78 +45,79 @@ impl From<OwnedFd> for DelayLock {
     }
 }
 
-/// The main loop's end of the channel from the `sleep` thread. Polling its file descriptor says
-/// when there is news.
+/// Receives news from the `sleep` thread for the main loop. Its file descriptor becomes readable
+/// when news arrives.
 #[derive(Debug)]
-pub(crate) struct Watch {
-    news: Receiver<News>,
+pub(crate) struct Watcher {
+    inbox: Receiver<News>,
     woken: UnixStream,
-    /// Keeps `woken` open. A closed stream always has something to read, so the main loop would
-    /// never wait again.
+    /// Keeps `woken` open even if the `sleep` thread ends. A closed stream is always readable, so
+    /// the main loop would never wait.
     _wake: UnixStream,
 }
 
-impl Watch {
-    /// Takes the news that has arrived, oldest first. It never waits.
+impl Watcher {
+    /// Receives all pending news, oldest first, without waiting.
     pub(crate) fn take(&self) -> Vec<News> {
-        // Each piece of news is sent before its byte. Reading the bytes first means that news
-        // which arrives in between still has a byte to wake the main loop with.
+        // Read the bytes before the news. `Reporter::send` sends the news first and then writes a
+        // byte, so the news for every byte that's read here is already in the channel.
         let _ = (&self.woken).read(&mut [0; 64]);
-        self.news.try_iter().collect()
+        self.inbox.try_iter().collect()
     }
 }
 
-impl AsFd for Watch {
+impl AsFd for Watcher {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.woken.as_fd()
     }
 }
 
-/// The `sleep` thread's end of the channel to the main loop.
+/// Sends news from the `sleep` thread to the main loop.
 #[derive(Debug)]
 pub(crate) struct Reporter {
-    news: Sender<News>,
+    sender: Sender<News>,
     wake: UnixStream,
 }
 
 impl Reporter {
     pub(crate) fn send(&self, news: News) {
-        // Sending only fails when the main loop has ended, and then nobody needs the news.
-        let _ = self.news.send(news);
-        // Writing only fails when the stream is full, and then it wakes the main loop anyway.
+        // Sending only fails if the main loop has ended.
+        let _ = self.sender.send(news);
+        // Ignore the error. Writing fails if the main loop has ended.
         let _ = (&self.wake).write(b"x");
     }
 }
 
-pub(crate) fn channel() -> io::Result<(Reporter, Watch)> {
+pub(crate) fn channel() -> io::Result<(Reporter, Watcher)> {
     let (sender, receiver) = mpsc::channel();
     let (wake, woken) = UnixStream::pair()?;
     wake.set_nonblocking(true)?;
     woken.set_nonblocking(true)?;
-    let watch = Watch {
-        news: receiver,
+    let watcher = Watcher {
+        inbox: receiver,
         woken,
         _wake: wake.try_clone()?,
     };
-    let reporter = Reporter { news: sender, wake };
-    Ok((reporter, watch))
+    let reporter = Reporter { sender, wake };
+    Ok((reporter, watcher))
 }
 
-/// Starts the `sleep` thread. `bus` gives the D-Bus connection to make, and the thread waits for
-/// `retry` after a problem before it connects again.
+/// Starts the `sleep` thread. `bus` returns a builder for each D-Bus connection, which lets the
+/// tests use a private D-Bus daemon. After a problem, the thread waits for `retry` before it
+/// reconnects.
 pub(crate) fn spawn(
     bus: impl Fn() -> Builder<'static> + Send + 'static,
     retry: Duration,
-) -> io::Result<Watch> {
-    let (reporter, watch) = channel()?;
+) -> io::Result<Watcher> {
+    let (reporter, watcher) = channel()?;
     thread::Builder::new()
         .name("sleep".to_owned())
         .spawn(move || {
-            // The last problem that was logged, so that a problem that stays is logged once.
             let mut logged = None;
             loop {
                 let Err(error) = zbus::block_on(follow(bus(), &reporter, &mut logged));
-                // The signal that the system woke up may never arrive now.
+                // Send `Wake` to make the main loop grab the keyboard again. Without a connection,
+                // the signal that the system woke up might never arrive.
                 reporter.send(News::Wake);
                 let problem = error.to_string();
                 if logged.as_ref() != Some(&problem) {
@@ -128,7 +129,7 @@ pub(crate) fn spawn(
                 thread::sleep(retry);
             }
         })?;
-    Ok(watch)
+    Ok(watcher)
 }
 
 #[zbus::proxy(
@@ -152,7 +153,7 @@ trait Logind {
     fn prepare_for_sleep(&self, start: bool) -> zbus::Result<()>;
 }
 
-/// Passes logind's signals on to `reporter` until there is a problem.
+/// Sends logind's signals to `reporter` until there is a problem.
 async fn follow(
     bus: Builder<'_>,
     reporter: &Reporter,
@@ -160,8 +161,8 @@ async fn follow(
 ) -> zbus::Result<std::convert::Infallible> {
     let connection = bus.method_timeout(CALL_TIMEOUT).build().await?;
     let logind = LogindProxy::new(&connection).await?;
-    // Listening starts before the question whether the system is about to sleep, so that a sleep
-    // that starts in between isn't missed.
+    // Start listening before checking whether the system is about to sleep, so that a signal in
+    // between isn't missed.
     let mut signals = logind.receive_prepare_for_sleep().await?;
     let mut lock = None;
     if logind.preparing_for_sleep().await? {
@@ -181,8 +182,8 @@ async fn follow(
     Err(zbus::Error::Failure("the D-Bus connection closed".into()))
 }
 
-/// Takes a lock for the next sleep. Without one, the main loop still releases the keyboard, but
-/// the system may sleep before it does.
+/// Requests a delay lock for the next sleep. If this fails, the main loop still releases the
+/// keyboard, but the system may sleep first.
 async fn delay_lock(logind: &LogindProxy<'_>) -> Option<DelayLock> {
     let why = "Release the keyboard, so that Alt+SysRq works";
     match logind.inhibit("sleep", "kbd-rgb", why, "delay").await {
@@ -204,7 +205,7 @@ mod tests {
     use super::*;
     use crate::testing::wait_for;
 
-    /// A D-Bus daemon of the test's own, whose socket is in `directory`.
+    /// A private D-Bus daemon for the test. Its socket is in `directory`.
     struct Bus {
         daemon: Child,
         address: String,
@@ -213,7 +214,7 @@ mod tests {
     impl Bus {
         fn start(directory: &tempfile::TempDir) -> Self {
             let socket = directory.path().join("bus");
-            // A D-Bus daemon that was killed leaves its socket file.
+            // A D-Bus daemon leaves its socket file behind when it is killed.
             let _ = std::fs::remove_file(&socket);
             let address = format!("unix:path={}", socket.display());
             let mut daemon = Command::new("dbus-daemon")
@@ -222,7 +223,7 @@ mod tests {
                 .stdout(Stdio::piped())
                 .spawn()
                 .expect("the tests need dbus-daemon");
-            // It prints its address once it accepts connections.
+            // The D-Bus daemon prints its address once it accepts connections.
             let mut line = String::new();
             BufReader::new(daemon.stdout.take().unwrap())
                 .read_line(&mut line)
@@ -244,7 +245,7 @@ mod tests {
         refuse: bool,
         /// The arguments of each call to `Inhibit`.
         calls: Vec<[String; 4]>,
-        /// The other end of each lock that was given out.
+        /// The other end of each lock that `Inhibit` returned.
         locks: Vec<UnixStream>,
     }
 
@@ -295,10 +296,10 @@ mod tests {
             wait_for(|| self.calls() >= count);
         }
 
-        /// Whether the daemon still has the lock that was given out at `index`.
+        /// True if the daemon still holds the lock at `index`.
         fn is_held(&self, index: usize) -> bool {
             let record = self.record.lock().unwrap();
-            // Reading a lock that was dropped gives the end of the stream, and not an error.
+            // If the lock was dropped, the read returns the end of the stream instead of an error.
             (&record.locks[index]).read(&mut [0]).is_err()
         }
     }
@@ -314,17 +315,17 @@ mod tests {
         .unwrap();
     }
 
-    fn watch(address: &str) -> Watch {
+    fn watcher(address: &str) -> Watcher {
         let address: zbus::Address = address.parse().unwrap();
         let bus = move || Builder::address(address.clone());
         spawn(bus, Duration::from_millis(20)).unwrap()
     }
 
-    /// Waits for the next news, the way the main loop does.
-    fn next(watch: &Watch) -> News {
+    /// Waits up to 5 seconds for the next news.
+    fn next(watcher: &Watcher) -> News {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let mut news = watch.take();
+            let mut news = watcher.take();
             assert!(news.len() <= 1, "{news:?}");
             if let Some(news) = news.pop() {
                 return news;
@@ -340,20 +341,20 @@ mod tests {
         let bus = Bus::start(&directory);
         let logind = FakeLogind::default();
         let connection = logind.serve(&bus);
-        let watch = watch(&bus.address);
+        let watcher = watcher(&bus.address);
         for round in 0..2 {
             logind.wait_for_calls(round + 1);
             assert!(logind.is_held(round));
             signal(&connection, true);
-            let News::Sleep(Some(lock)) = next(&watch) else {
+            let News::Sleep(Some(lock)) = next(&watcher) else {
                 panic!("expected a sleep with a lock");
             };
             assert!(logind.is_held(round), "the main loop has the lock now");
-            // A process that another test is starting can have a copy of the lock for a moment.
+            // A process that another test is starting can briefly hold a copy of the lock.
             drop(lock);
             wait_for(|| !logind.is_held(round));
             signal(&connection, false);
-            assert!(matches!(next(&watch), News::Wake));
+            assert!(matches!(next(&watcher), News::Wake));
         }
         let record = logind.record.lock().unwrap();
         let [what, who, _, mode] = &record.calls[0];
@@ -367,7 +368,7 @@ mod tests {
         let logind = FakeLogind::default();
         logind.record.lock().unwrap().preparing = true;
         let _connection = logind.serve(&bus);
-        assert!(matches!(next(&watch(&bus.address)), News::Sleep(None)));
+        assert!(matches!(next(&watcher(&bus.address)), News::Sleep(None)));
         assert_eq!(logind.calls(), 0, "logind refuses a lock this late");
     }
 
@@ -378,10 +379,10 @@ mod tests {
         let logind = FakeLogind::default();
         logind.record.lock().unwrap().refuse = true;
         let connection = logind.serve(&bus);
-        let watch = watch(&bus.address);
+        let watcher = watcher(&bus.address);
         logind.wait_for_calls(1);
         signal(&connection, true);
-        assert!(matches!(next(&watch), News::Sleep(None)));
+        assert!(matches!(next(&watcher), News::Sleep(None)));
     }
 
     #[test]
@@ -390,19 +391,19 @@ mod tests {
         let bus = Bus::start(&directory);
         let logind = FakeLogind::default();
         let connection = logind.serve(&bus);
-        let watch = watch(&bus.address);
+        let watcher = watcher(&bus.address);
         logind.wait_for_calls(1);
         signal(&connection, true);
-        assert!(matches!(next(&watch), News::Sleep(Some(_))));
-        // The signal that the system woke up never comes.
+        assert!(matches!(next(&watcher), News::Sleep(Some(_))));
+        // The signal that the system woke up never arrives.
         drop(bus);
-        wait_for(|| matches!(watch.take().first(), Some(News::Wake)));
+        wait_for(|| matches!(watcher.take().first(), Some(News::Wake)));
 
         let bus = Bus::start(&directory);
         let connection = logind.serve(&bus);
         logind.wait_for_calls(2);
-        watch.take();
+        watcher.take();
         signal(&connection, true);
-        assert!(matches!(next(&watch), News::Sleep(Some(_))));
+        assert!(matches!(next(&watcher), News::Sleep(Some(_))));
     }
 }

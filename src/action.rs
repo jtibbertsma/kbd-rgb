@@ -1,4 +1,4 @@
-//! Colors and effects that a Menu combo, the color dialog, or `kbdrgb` asks for.
+//! Changes to the keyboard's colors and effects.
 
 use std::fmt;
 use std::time::Duration;
@@ -11,8 +11,8 @@ use crate::seconds::format_seconds;
 use crate::setting::{Cycle, Pattern, Period, PeriodOutOfRange, Step, WrongStepCount};
 use crate::zone::Target;
 
-/// A change to what part of the keyboard is set to. It prints as the arguments you'd type after
-/// `kbdrgb` to get it, such as `cycle -z all -t 2 FF0000 0000FF`.
+/// A change to the color or effect of one zone or the whole keyboard. It prints as the `kbdrgb`
+/// arguments that make the same change, such as `cycle -z all -t 2 FF0000 0000FF`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Action {
     pub(crate) target: Target,
@@ -21,14 +21,14 @@ pub(crate) struct Action {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Change {
-    /// Sets `color`, fading to it over `fade` along `curve`.
+    /// Fades to `color`, or sets it immediately if `fade` is zero.
     Color {
         color: Color,
         fade: FadeTime,
         curve: Ease,
     },
-    /// Starts an effect. Without a `period`, the effect uses the default from the settings file.
-    /// Without a `time_limit`, it runs until its zone gets a new setting.
+    /// Starts an effect. If `period` is `None`, it uses the default from the settings file. If
+    /// `time_limit` is `None`, it runs until the zone is assigned a new setting.
     Effect {
         pattern: Pattern,
         period: Option<Period>,
@@ -77,7 +77,7 @@ impl fmt::Display for Action {
     }
 }
 
-/// How long a zone takes to fade to a new color: 0 to 60 seconds. Zero sets the color at once.
+/// The time that a zone takes to fade to a new color, from 0 to 60 seconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
 #[serde(try_from = "f64", into = "f64")]
 pub(crate) struct FadeTime(Duration);
@@ -117,7 +117,7 @@ impl From<FadeTime> for f64 {
     }
 }
 
-/// How long a timed effect runs: 0.1 seconds to a day.
+/// The time that a timed effect runs, from 0.1 seconds to one day.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "f64", into = "f64")]
 pub(crate) struct TimeLimit(Duration);
@@ -178,17 +178,17 @@ impl fmt::Display for Kind {
     }
 }
 
-/// An action as the user typed it, before it has been checked. The color dialog's text and
-/// `kbdrgb`'s arguments both become a `Draft`, and [`Draft::build`] is the only way to turn one into
-/// an [`Action`], so an `Action` is always valid.
+/// An action that hasn't been validated. The color dialog's text and `kbdrgb`'s arguments are both
+/// parsed into a `Draft`. [`Draft::build`] validates the draft and turns it into an [`Action`].
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Draft {
     pub(crate) kind: Kind,
-    /// Each color, with the curve it was given as `COLOR:CURVE`.
+    /// Each color, and its curve if it was written as `COLOR:CURVE`.
     pub(crate) steps: Vec<(Color, Option<Ease>)>,
-    /// The time to fade to a color, or an effect's time from one color to the next.
+    /// The time to fade to a color, or the time that an effect takes to fade from one color to the
+    /// next.
     pub(crate) time: Option<Duration>,
-    /// The curve for every fade, except into a color that has its own.
+    /// The default curve for fades. A `COLOR:CURVE` overrides it for the fade into that color.
     pub(crate) ease: Option<Ease>,
     pub(crate) time_limit: Option<Duration>,
 }
@@ -239,7 +239,7 @@ impl Draft {
                 if self.time_limit.is_some() {
                     return Err(ActionError::TakesNoTimeLimit(kind));
                 }
-                // A color that is set at once has no fade for a curve to shape.
+                // The color is set immediately, so there is no fade for the curve to apply to.
                 if fade.get().is_zero() && own_curve.or(self.ease).is_some() {
                     return Err(ActionError::CurveNeedsTime);
                 }

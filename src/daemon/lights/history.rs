@@ -4,8 +4,8 @@ use std::num::NonZeroUsize;
 
 use super::state::Scene;
 
-/// The scenes that undo and redo move between. It holds at most `depth` scenes in each direction,
-/// and the oldest scene is dropped when another one is added.
+/// The scenes for undo and redo. `past` and `future` can each contain up to `depth` scenes. When
+/// one of them is full, its oldest scene is removed to make room for a new one.
 #[derive(Debug)]
 pub(super) struct History {
     past: VecDeque<Scene>,
@@ -22,14 +22,14 @@ impl History {
         }
     }
 
-    /// Saves `scene` for undo. Call it before a change. A change ends redo.
+    /// Saves `scene` for undo, and clears the scenes for redo.
     pub(super) fn remember(&mut self, scene: &Scene) {
         self.keep_past(scene);
         self.future.clear();
     }
 
-    /// Goes back to the most recent scene that's different from `scene`. When there is none, it
-    /// goes back to `oldest`.
+    /// Goes back to the most recent saved scene that is different from `scene`, or to `oldest` if
+    /// there isn't one.
     pub(super) fn undo(&mut self, scene: &Scene, oldest: Scene) -> Scene {
         while self.past.back() == Some(scene) {
             self.past.pop_back();

@@ -1,5 +1,5 @@
-//! Runs the real `kbdrgb` binary. The library's own tests cover what `kbdrgb` does in detail.
-//! These check that the binary is wired up: its arguments, its output, and its exit status.
+//! Tests the arguments, output, and exit status of the real `kbdrgb` binary. The library's tests
+//! cover its behavior in detail.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::thread;
 
-/// A keyboard's LED directory in a temporary directory, and a place for a socket.
+/// A temporary LED directory, and a path for a socket.
 struct Keyboard {
     directory: tempfile::TempDir,
 }
@@ -45,8 +45,7 @@ fn text(bytes: &[u8]) -> &str {
     std::str::from_utf8(bytes).unwrap()
 }
 
-/// Stands in for the daemon: answers one connection on `socket` with `answer`, and returns the
-/// line that `kbdrgb` sent.
+/// Acts as the daemon for one connection, and returns the line that `kbdrgb` sent.
 fn answer_once(socket: &Path, answer: &'static str) -> thread::JoinHandle<String> {
     let listener = UnixListener::bind(socket).unwrap();
     thread::spawn(move || {
@@ -146,7 +145,8 @@ fn with_a_daemon_the_request_goes_over_the_socket_as_one_line_of_json() {
         "change": {"Color": {"color": "FF0000", "fade": 2.0, "curve": "linear"}},
     }]});
     assert_eq!(request, expected);
-    // The daemon sets the color. kbdrgb only writes it when there is no daemon.
+    // The color hasn't changed, because the daemon writes the color, and this test's daemon is
+    // fake.
     assert_eq!(keyboard.color("left"), "FFFFFF");
 }
 

@@ -1,50 +1,50 @@
 use std::time::{Duration, Instant};
 
-/// Decides when to write the fading zones' next colors, so that fades don't send the keyboard
-/// controller more writes than it can take. Every fading zone is drawn in the same frame, so that
-/// their writes are in one batch.
+/// Schedules the frames of the fading zones, so that the keyboard controller doesn't receive more
+/// writes than it can handle. Every fading zone is written in the same frame, so that the writes
+/// are in one batch.
 #[derive(Debug)]
 pub(super) struct Frames {
-    /// The shortest time between two frames.
+    /// The minimum time between two frames.
     frame: Duration,
     /// When the last frame started.
     last: Option<Instant>,
-    /// The earliest time that the next frame can start, because of the writes before it.
-    gap_over: Option<Instant>,
-    /// When the next frame is due. `None` means that nothing is fading.
+    /// The earliest time that the next frame can start.
+    earliest: Option<Instant>,
+    /// When the next frame is due, or `None` if nothing is fading.
     due: Option<Instant>,
 }
 
 impl Frames {
-    /// The time that each write of a fade takes up. It allows 30 writes a second. At 40 a second,
-    /// the keyboard controller misses some writes, and fades look choppy.
+    /// Limits fades to 30 writes per second. At 40 per second, the keyboard controller misses some
+    /// writes.
     pub(super) const MIN_GAP: Duration = Duration::from_nanos(1_000_000_000 / 30);
 
     pub(super) fn new(frame: Duration) -> Self {
         Frames {
             frame,
             last: None,
-            gap_over: None,
+            earliest: None,
             due: None,
         }
     }
 
-    /// Makes the next frame wait until `writes` writes that started at `now` have had their time.
+    /// Delays the next frame by `MIN_GAP` for each write.
     pub(super) fn leave_gap(&mut self, writes: u32, now: Instant) {
-        self.gap_over = self.gap_over.max(Some(now + Frames::MIN_GAP * writes));
+        self.earliest = self.earliest.max(Some(now + Frames::MIN_GAP * writes));
     }
 
     pub(super) fn schedule(&mut self, fading: bool, now: Instant) {
         let ready = self.last.map_or(now, |last| last + self.frame);
-        self.due = fading.then(|| ready.max(self.gap_over.unwrap_or(now)));
+        self.due = fading.then(|| ready.max(self.earliest.unwrap_or(now)));
     }
 
     pub(super) fn due(&self) -> Option<Instant> {
         self.due
     }
 
-    /// Starts a frame at `now`, unless the last one started less than a frame ago. Returns whether
-    /// it did.
+    /// Starts a frame at `now` if at least `frame` has passed since the last frame started. Returns
+    /// true if it started a frame.
     pub(super) fn start(&mut self, now: Instant) -> bool {
         let ready = self.last.is_none_or(|last| now >= last + self.frame);
         if ready {

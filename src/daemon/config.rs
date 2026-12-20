@@ -1,4 +1,4 @@
-//! The daemon's settings, which come from a TOML file.
+//! The daemon's settings, which are read from a TOML file.
 
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
@@ -17,8 +17,8 @@ use crate::{leds, request};
 
 pub(crate) const DEFAULT_PATH: &str = "/etc/kbd-rgb/config.toml";
 
-/// Every setting. A group of settings is a table in the file, and each part of the daemon is
-/// given only the groups it uses. `config.toml` in the repository explains each setting.
+/// All of the daemon's settings. Each group of settings is a table in the settings file.
+/// `config.toml` in the repository documents every setting.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub(crate) struct Config {
@@ -99,8 +99,7 @@ pub(crate) struct System {
     pub(crate) stable_after: Duration,
 }
 
-/// The defaults that the three effects use when an action gives no time, and what a rainbow and a
-/// pulse look like.
+/// The default times of the three effects, and the appearance of the rainbow and the pulse.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct Effects {
     pub(crate) cycle: CycleSettings,
@@ -134,7 +133,7 @@ impl ConfigError {
 }
 
 impl Config {
-    /// Reads the settings file at `path`. A file that doesn't exist gives the defaults.
+    /// Reads the settings file at `path`. If the file doesn't exist, it returns the defaults.
     pub(crate) fn load(path: &Path) -> Result<Self, ConfigError> {
         let text = match fs::read_to_string(path) {
             Ok(text) => text,
@@ -267,8 +266,8 @@ impl Default for System {
     }
 }
 
-/// The key to hold for the color combos. In the settings file it's a key's name from the kernel,
-/// with or without `KEY_` and in any case, such as `COMPOSE` for `KEY_COMPOSE`.
+/// The key to hold for the color combos. In the settings file, it's the kernel's name for the key,
+/// in any case and with or without `KEY_`. For example, `COMPOSE` is `KEY_COMPOSE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "String")]
 pub(crate) struct ModKey(pub(crate) KeyCode);
@@ -394,8 +393,8 @@ mod tests {
         assert_eq!(read(example), Ok(Config::default()));
     }
 
-    /// A commented-out setting is a line that starts with `#` and then the setting's name, with no
-    /// space between them. Lines of explanation have a space after the `#`.
+    /// In `config.toml`, a commented-out setting has no space after the `#`, and an explanation has
+    /// a space after the `#`.
     #[test]
     fn the_repositorys_config_toml_has_the_defaults_from_the_code() {
         let example = include_str!("../../config.toml");

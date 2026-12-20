@@ -4,11 +4,12 @@
 #   sudo make install    installs them and starts the kbd-rgb service
 #   sudo make uninstall  stops the service and removes everything that install added
 #
-# "sudo make install" never builds, so that cargo never runs as root. It stops if the binaries are
-# missing or older than the code.
+# "sudo make install" doesn't build anything, so that cargo never runs as root. It fails if the
+# binaries are missing or older than the code.
 
 SOURCES := Cargo.toml Cargo.lock $(shell find src -name '*.rs')
-# cargo doesn't touch a binary that it didn't have to rebuild, so this file records the last build.
+# This file records the time of the last build, because cargo doesn't update the timestamp of a
+# binary that it didn't rebuild.
 BUILT := target/release/.built
 
 LED := /sys/class/leds/system76::kbd_backlight
@@ -16,7 +17,8 @@ LED_FILES := brightness trigger color_left color_center color_right color_extra
 SERVICE := /etc/systemd/system/kbd-rgb.service
 SETTINGS := /etc/kbd-rgb/config.toml
 
-# The user who gets to write the keyboard's colors. Under sudo, that is the user who ran it.
+# The user who gets permission to write the keyboard's colors. With sudo, this is the user who ran
+# sudo.
 INSTALL_USER ?= $(SUDO_USER)
 
 .PHONY: build install uninstall

@@ -19,9 +19,12 @@ use crate::seconds::parse_seconds;
 use crate::text;
 use crate::zone::{PerZone, Target, Zone};
 
-/// Control the keyboard's colors on a System76 laptop.
 #[derive(Debug, Parser)]
-#[command(name = "kbdrgb", after_help = AFTER_HELP)]
+#[command(
+    name = "kbdrgb",
+    about = "Control the keyboard's colors on a System76 laptop",
+    after_help = AFTER_HELP
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -43,7 +46,7 @@ print the colors.";
 enum Command {
     /// Set a color
     Color {
-        /// The color as RRGGBB, or RRGGBB:EASE to give the fade its curve
+        /// The color as RRGGBB, or RRGGBB:EASE to set the fade's curve
         #[arg(value_name = "COLOR")]
         step: StepArgument,
         #[command(flatten)]
@@ -53,9 +56,10 @@ enum Command {
     },
     /// Set each zone's color or effect
     Zones {
-        /// Up to four settings, for left, center, right, and the numpad. Each one is written as in
-        /// the color dialog: 00FF00, 00FF00,0000FF (a cycle), pulse,00FFAA, rainbow, or
-        /// "00FF00 0000FF 2" (2 seconds per color). Zones left out are white
+        /// Up to four settings, for left, center, right, and the numpad. Each one is in the color
+        /// dialog's syntax: 00FF00, 00FF00,0000FF (a cycle), pulse,00FFAA, rainbow, or "00FF00
+        /// 0000FF 2" (2 seconds per color). If you give fewer than four, the remaining zones are
+        /// set to white
         #[arg(value_name = "SETTING", required = true)]
         settings: Vec<String>,
         #[command(flatten)]
@@ -63,7 +67,7 @@ enum Command {
     },
     /// Fade between 2 to 16 colors, over and over
     Cycle {
-        /// Each color as RRGGBB, or RRGGBB:EASE to give the fade into it its own curve
+        /// Each color as RRGGBB, or RRGGBB:EASE to set the curve of the fade into that color
         #[arg(value_name = "COLOR")]
         steps: Vec<StepArgument>,
         #[command(flatten)]
@@ -73,7 +77,7 @@ enum Command {
         #[command(flatten)]
         time_limit: ForOption,
     },
-    /// Fade through the rainbow's colors, each zone further along them than the last
+    /// Fade through the rainbow's colors. Each zone is ahead of the zone to its left
     Rainbow {
         #[command(flatten)]
         zone: ZoneOption,
@@ -99,8 +103,7 @@ enum Command {
         /// From 0 to 255
         level: u8,
     },
-    /// Print the brightness, each zone's color or effect, and a zones command that sets them all
-    /// again
+    /// Print the brightness, each zone's color or effect, and a zones command that restores them
     Status,
 }
 
@@ -116,15 +119,15 @@ struct FadeOptions {
     /// Seconds to fade from one color to the next
     #[arg(short, long, value_name = "SECONDS", value_parser = seconds)]
     time: Option<Duration>,
-    /// How each fade speeds up and slows down: linear, ease, ease-in, ease-out, ease-in-out, or a
-    /// cubic bezier X1,Y1,X2,Y2 with each number from 0 to 1
+    /// The easing curve of each fade: linear, ease, ease-in, ease-out, ease-in-out, or a cubic
+    /// bezier X1,Y1,X2,Y2 with each number from 0 to 1
     #[arg(short, long, value_name = "EASE")]
     ease: Option<Ease>,
 }
 
 #[derive(Debug, Args)]
 struct ForOption {
-    /// Stop after this many seconds, and stay on the color it stopped on
+    /// Stop the effect after this many seconds, and keep the color that it stopped on
     #[arg(short = 'd', long = "for", value_name = "SECONDS", value_parser = seconds)]
     time_limit: Option<Duration>,
 }
@@ -134,7 +137,7 @@ fn seconds(text: &str) -> Result<Duration, String> {
         .ok_or_else(|| format!("\"{text}\" isn't a number of seconds like 2 or 0.5."))
 }
 
-/// `COLOR` or `COLOR:CURVE`, where `CURVE` is for fading into `COLOR`.
+/// A color written as `COLOR` or `COLOR:CURVE`. `CURVE` is the curve of the fade into `COLOR`.
 #[derive(Debug, Clone, Copy)]
 struct StepArgument(Color, Option<Ease>);
 
@@ -152,13 +155,12 @@ impl FromStr for StepArgument {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Invocation {
     Ask(Request),
-    /// A new brightness, which `kbdrgb` writes itself.
+    /// Sets the brightness. `kbdrgb` writes it directly instead of sending it to the daemon.
     Brightness(u8),
 }
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum UsageError {
-    /// The arguments don't fit the command. This is also how clap hands back `--help`'s text.
     #[error(transparent)]
     Arguments(#[from] clap::Error),
     #[error(
@@ -225,9 +227,9 @@ where
     Ok(Invocation::Ask(Request::Run(vec![action?])))
 }
 
-/// Turns the arguments of `kbdrgb zones` into one action for each zone. Each string in `settings`
-/// is one zone's color or effect, read like text typed in the color dialog. Zones without a string
-/// are set to white. `fade` applies to any zone whose text doesn't give its own time or curve.
+/// Parses the arguments of `kbdrgb zones` into one action for each zone. Each string in `settings`
+/// is in the color dialog's syntax. If there are fewer strings than zones, the remaining zones are
+/// set to white. `fade` contains the default time and curve.
 fn zone_actions(settings: &[String], fade: &FadeOptions) -> Result<Vec<Action>, UsageError> {
     if settings.len() > Zone::ALL.len() {
         return Err(UsageError::TooManyZones);
@@ -240,8 +242,8 @@ fn zone_actions(settings: &[String], fade: &FadeOptions) -> Result<Vec<Action>, 
             let text = settings.get(index).unwrap_or(&white);
             let mut draft = text::parse(text)?;
             draft.time = draft.time.or(fade.time);
-            // A plain color that is set at once can't use a curve, so the curve that `-e` gives
-            // every zone only goes to the zones that fade.
+            // Don't use the curve from `-e` for a zone whose color is set immediately, because a
+            // curve without a fade is an error.
             let fades = draft.kind != Kind::Color || draft.time.is_some_and(|time| !time.is_zero());
             if fades {
                 draft.ease = draft.ease.or(fade.ease);
@@ -253,18 +255,19 @@ fn zone_actions(settings: &[String], fade: &FadeOptions) -> Result<Vec<Action>, 
         .collect()
 }
 
-/// Runs `kbdrgb` with the arguments it was started with.
+/// Entry point for the `kbdrgb` CLI.
 #[must_use]
 pub fn main() -> ExitCode {
     let invocation = match parse(std::env::args_os().skip(1)) {
         Ok(invocation) => invocation,
-        // clap prints its own errors and `--help`, and picks the exit status for each.
+        // `error.exit()` prints the error or the help text, and exits with the right status.
         Err(UsageError::Arguments(error)) => error.exit(),
         Err(error) => return fail(&error),
     };
     match carry_out(invocation, &Paths::from_environment()) {
         Ok(output) => {
-            // A reader that has gone away, as in `kbdrgb status | head -1`, is not an error.
+            // Ignore write errors. The most likely cause is that the reader closed the pipe. For
+            // example, `kbdrgb status | head -1` can cause this.
             let _ = io::stdout().write_all(output.as_bytes());
             ExitCode::SUCCESS
         }
@@ -284,8 +287,7 @@ struct Paths {
 }
 
 impl Paths {
-    /// The usual paths, unless `KBDRGB_LED` or `KBDRGB_SOCKET` names another one. The tests set
-    /// those.
+    /// The default paths. The tests override them with `KBDRGB_LED` and `KBDRGB_SOCKET`.
     fn from_environment() -> Self {
         let path = |variable, default: &str| {
             std::env::var_os(variable).map_or_else(|| default.into(), PathBuf::from)
@@ -299,7 +301,7 @@ impl Paths {
 
 #[derive(Debug, thiserror::Error)]
 enum Failure {
-    /// The daemon's reason for not doing what was asked.
+    /// The daemon's reason for rejecting the request.
     #[error("{0}")]
     Rejected(String),
     #[error("no answer from the kbd-rgb daemon")]
@@ -326,7 +328,7 @@ impl Failure {
 
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Does what the command line asked for, and returns what to print.
+/// Runs the command, and returns the text to print.
 fn carry_out(invocation: Invocation, paths: &Paths) -> Result<String, Failure> {
     let mut files = LedFiles::new(&paths.led);
     let request = match invocation {
@@ -343,7 +345,8 @@ fn carry_out(invocation: Invocation, paths: &Paths) -> Result<String, Failure> {
         Ok(Response::Status(status)) => Ok(status_text(&files, &status)),
         Ok(Response::Rejected(reason)) => Err(Failure::Rejected(reason)),
         Err(ReadError::Malformed(_) | ReadError::TooLong) => Err(Failure::NoAnswer),
-        // The daemon can't be reached, so it isn't running, and kbdrgb does what it can itself.
+        // The daemon can't be reached. Without it, `kbdrgb` can only set plain colors and print the
+        // current colors.
         Err(ReadError::Io(_)) => match request {
             Request::Run(actions) => set_plain_colors(&mut files, &actions).map(|()| String::new()),
             Request::Status => leds_status(&files),
@@ -351,8 +354,8 @@ fn carry_out(invocation: Invocation, paths: &Paths) -> Result<String, Failure> {
     }
 }
 
-/// Without the daemon, writes plain colors straight to the keyboard. Anything that changes over
-/// time needs the daemon. Every action is checked before any color is written.
+/// Writes plain colors to the keyboard when the daemon isn't running. Fades and effects need the
+/// daemon, so they return an error. Every action is checked before any color is written.
 fn set_plain_colors(files: &mut LedFiles, actions: &[Action]) -> Result<(), Failure> {
     let mut colors = Vec::new();
     for action in actions {
@@ -383,8 +386,8 @@ fn brightness_line(files: &LedFiles) -> String {
     }
 }
 
-/// What `status` prints with the daemon: each zone's setting as the color dialog writes it, and a
-/// `kbdrgb zones` command that sets them all again.
+/// The output of `status` when the daemon is running: each zone's setting in the color dialog's
+/// syntax, and a `kbdrgb zones` command that restores the settings.
 fn status_text(files: &LedFiles, status: &PerZone<ZoneStatus>) -> String {
     let mut text = brightness_line(files);
     let mut settings = Vec::new();
@@ -402,7 +405,7 @@ fn status_text(files: &LedFiles, status: &PerZone<ZoneStatus>) -> String {
     text
 }
 
-/// What `status` prints without the daemon: the colors that the keyboard has now.
+/// The output of `status` when the daemon isn't running: the keyboard's current colors.
 fn leds_status(files: &LedFiles) -> Result<String, Failure> {
     let mut text = brightness_line(files);
     let mut colors = Vec::new();
@@ -418,7 +421,7 @@ fn leds_status(files: &LedFiles) -> Result<String, Failure> {
 }
 
 fn quoted(words: &[String]) -> String {
-    // Quoting only fails for a word with a NUL byte in it, which no setting has.
+    // Quoting only fails for a word that contains a NUL byte, and settings never contain one.
     shlex::try_join(words.iter().map(String::as_str)).unwrap_or_else(|_| words.join(" "))
 }
 
@@ -688,10 +691,10 @@ mod tests {
         assert!(help.to_string().contains("--zone") || help.to_string().contains("cycle"));
     }
 
-    // Carrying a command out
+    // Running a command
 
-    /// A keyboard's LED directory in a temporary directory, and optionally a daemon that writes
-    /// to it and listens on a socket next to it.
+    /// A temporary LED directory, and optionally a daemon that writes to it and listens on a
+    /// socket.
     struct Fixture {
         paths: Paths,
         directory: tempfile::TempDir,
@@ -742,7 +745,7 @@ mod tests {
             fixture
         }
 
-        /// Runs a `kbdrgb` command line, and returns what it prints or the error it reports.
+        /// Runs a `kbdrgb` command line, and returns its output or its error message.
         fn kbdrgb(&self, line: &str) -> Result<String, String> {
             let arguments = shlex::split(line).unwrap();
             let invocation = parse(arguments).map_err(|error| error.to_string())?;
@@ -856,8 +859,9 @@ mod tests {
         }
     }
 
-    /// The ways that the daemon can be missing: no socket file, a socket file that a daemon left
-    /// behind, and a socket that this user may not use.
+    /// A fixture for each way that the daemon can be missing: there is no socket file, the socket
+    /// file was left by a daemon that exited, or the user doesn't have permission to use the
+    /// socket.
     fn fixtures_without_a_daemon() -> Vec<(&'static str, Fixture)> {
         use std::os::unix::fs::PermissionsExt;
         let no_socket = Fixture::without_daemon();

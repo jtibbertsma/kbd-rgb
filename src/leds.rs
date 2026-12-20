@@ -12,9 +12,9 @@ pub(crate) trait LedWriter {
     fn write(&mut self, zone: Zone, color: Color) -> io::Result<()>;
 }
 
-/// The driver's LED directory. It has a `color_left`, `color_center`, `color_right` and
-/// `color_extra` file, which each hold a color as `RRGGBB`, and a `brightness` file, which holds a
-/// number from 0 to 255.
+/// The driver's LED directory. The files `color_left`, `color_center`, `color_right`, and
+/// `color_extra` each contain a color as `RRGGBB`. The `brightness` file contains a number from 0
+/// to 255.
 #[derive(Debug, Clone)]
 pub(crate) struct LedFiles {
     directory: PathBuf,
@@ -35,7 +35,7 @@ impl LedFiles {
         self.directory.join(format!("color_{zone}"))
     }
 
-    /// The color that `zone` has now, as the driver prints it.
+    /// The current color of `zone`, as the driver prints it.
     pub(crate) fn color(&self, zone: Zone) -> io::Result<String> {
         Ok(fs::read_to_string(self.color_file(zone))?.trim().to_owned())
     }

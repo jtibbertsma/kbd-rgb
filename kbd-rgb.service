@@ -1,7 +1,8 @@
 [Unit]
 Description=System76 keyboard color control (Menu-key combos + caps lock indicator)
 After=systemd-udevd.service
-# Keep retrying if the keyboard device isn't there yet (e.g. a remapper that starts later).
+# Keep retrying if the keyboard isn't connected yet, for example because a key remapper starts
+# later.
 StartLimitIntervalSec=0
 
 [Service]

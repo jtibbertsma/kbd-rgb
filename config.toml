@@ -15,19 +15,19 @@
 # The key to hold for the color combos. COMPOSE is the Menu key.
 #mod-key = "COMPOSE"
 
-# The keyboard to grab, as a device path or a device name, such as a key remapper's virtual
-# keyboard.
+# The keyboard to grab, as a device path or a device name.
 #device = "/dev/input/by-path/platform-i8042-serio-0-event-kbd"
 
-# The most changes that Menu+Backspace can go back through.
+# The maximum number of changes that Menu+Backspace can undo.
 #undo-depth = 100
 
-# The shortest time between two colors that a fading zone gets. Lowering it makes fades smoother,
-# at the cost of more CPU.
+# The minimum time between color updates during a fade. Lowering it makes fades smoother but uses
+# more CPU.
 #frame = 0.1
 
-# A fading color is written again only once a channel has moved 1/N of the brightest channel, where
-# N is this setting. Raising it makes slow fades smoother, at the cost of more CPU.
+# Controls how much a fading color has to change before it's written to the keyboard. The minimum
+# change is the brightest channel's value divided by this setting. Raising it makes slow fades
+# smoother but uses more CPU.
 #visible-step = 32
 
 [palette]
@@ -38,35 +38,34 @@
 #names = ["white", "red", "orange", "yellow", "green", "teal", "sky blue", "blue", "purple", "pink"]
 
 [caps]
-# The colors the left zone fades through while caps lock is on.
+# The colors that the left zone fades through while caps lock is on.
 #colors = ["FF0000", "FF0000", "FF0000", "FF0000", "FF0000", "FFFFFF", "FFFFFF"]
 
-# The time from one caps lock color to the next.
+# The time to fade from one caps lock color to the next.
 #delay = 0.2
 
-# The easing curve into each caps lock color.
+# The easing curve of the caps lock fades.
 #ease = "0,0,0.2,1"
 
-# The other zones' color while caps lock is on.
+# The color of the other zones while caps lock is on.
 #other = "FFFFFF"
 
 [cycle]
-# The time per color for a cycle from kbdrgb or the color dialog that doesn't give a time.
+# The default time per color for a cycle from kbdrgb or the color dialog.
 #delay = 1.0
 
 [rainbow]
-# The colors a rainbow goes through. The default goes around the hue wheel.
+# The colors that a rainbow fades through. The default is six colors around the hue wheel.
 #colors = ["FF0000", "FFFF00", "00FF00", "00FFFF", "0000FF", "FF00FF"]
 
-# The time per color for a rainbow that doesn't give a time.
+# The default time per color for a rainbow.
 #delay = 0.6
 
-# How many colors further along the rainbow each zone is than the zone to its left. The default is
-# two thirds.
+# The number of colors that each zone is ahead of the zone to its left.
 #lag = 0.6666666666666666
 
 [pulse]
-# The time to fade between the pulse color and its dim copy, for a pulse that doesn't give a time.
+# The default time to fade between the pulse color and its dim copy.
 #delay = 0.5
 
 # The brightness of the pulse's dim copy, from 0 to 1.
@@ -74,32 +73,32 @@
 
 # Devices, files, and limits. These rarely need changing.
 [system]
-# The name of the virtual keyboard that the daemon passes keys on through.
+# The name of the virtual keyboard that forwards keys to the desktop.
 #virtual-name = "kbd-rgb virtual keyboard"
 
 # The keyboard's LED directory.
 #led = "/sys/class/leds/system76::kbd_backlight"
 
-# The caps lock LEDs, which the daemon reads when it starts to find out whether caps lock is on.
+# The caps lock LED files. The daemon reads them at startup to check whether caps lock is on.
 #caps-glob = "/sys/class/leds/input*::capslock/brightness"
 
-# The file that saves each zone's color or effect, so that they come back after a restart.
+# The file that stores each zone's color or effect across restarts.
 #state-file = "/var/lib/kbd-rgb/state.json"
 
-# The Unix socket that kbdrgb sends its commands to.
+# The Unix socket that kbdrgb sends its requests to.
 #socket = "/run/kbd-rgb/socket"
 
-# The longest kbdrgb command, in bytes.
+# The maximum size of a kbdrgb request, in bytes.
 #max-request = 65536
 
-# The time kbdrgb gets to send its command.
+# The time that kbdrgb has to send its request.
 #request-timeout = 1.0
 
-# The file that records the current startup problem between failed starts.
+# The file that stores the current startup problem across restarts.
 #problem-file = "/run/kbd-rgb/problem.json"
 
-# The number of failed starts in a row before the desktop user is notified.
+# The number of consecutive failed starts before the desktop user is notified.
 #report-after = 3
 
-# The time the daemon has to run before a reported problem is taken to be fixed.
+# The time that the daemon has to run before a startup problem is considered fixed.
 #stable-after = 30.0

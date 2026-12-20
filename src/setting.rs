@@ -1,4 +1,4 @@
-//! What a zone can be set to.
+//! The setting of a zone, which is a color or an effect.
 
 use std::time::Duration;
 
@@ -7,30 +7,29 @@ use serde::{Deserialize, Serialize};
 use crate::color::Color;
 use crate::ease::Ease;
 
-/// What a zone is set to, as it was asked for. The colors that an effect goes through are worked
-/// out from this when a frame is drawn.
+/// The color or effect of a zone. During a transition, this is the transition's final color. The
+/// colors of an effect are computed when a frame is drawn.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Setting {
     Color(Color),
     Effect(Effect),
 }
 
-/// A color that changes over time, over and over, until the zone gets a new setting.
+/// A repeating color change that runs until the zone is assigned a new setting.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Effect {
     pub(crate) pattern: Pattern,
     pub(crate) period: Period,
 }
 
-/// The colors an effect goes through.
+/// The colors of an effect, and the curves of the fades between them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Pattern {
     /// Fades from each step's color to the next, then back to the first.
     Cycle(Cycle),
-    /// Fades through the rainbow's colors. Each zone is further along them than the zone to its
-    /// left. `ease` is the curve into every color.
+    /// Fades through the rainbow's colors. Each zone is ahead of the zone to its left.
     Rainbow { ease: Ease },
-    /// Fades between `color` and a dim copy of it. `ease` is the curve in both directions.
+    /// Fades between `color` and a dim copy of it.
     Pulse { color: Color, ease: Ease },
 }
 
@@ -44,7 +43,7 @@ impl Pattern {
         }
     }
 
-    /// The curve that every fade of the pattern has, or `None` if a cycle's steps have different
+    /// The curve of every fade in the pattern, or `None` if the steps of a cycle have different
     /// curves.
     pub(crate) fn common_curve(&self) -> Option<Ease> {
         match self {
@@ -53,7 +52,7 @@ impl Pattern {
         }
     }
 
-    /// The colors that the pattern was given, as `kbdrgb` and the color dialog write them.
+    /// The pattern's colors in the syntax of `kbdrgb` and the color dialog.
     pub(crate) fn color_words(&self) -> Vec<String> {
         match self {
             Pattern::Cycle(cycle) => cycle.step_words(),
@@ -66,11 +65,11 @@ impl Pattern {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Step {
     pub(crate) color: Color,
-    /// The curve for fading into `color` from the step before it.
+    /// The curve of the fade into `color`.
     pub(crate) curve: Ease,
 }
 
-/// The steps of a cycle. There are always 2 to 16 of them.
+/// A list of 2 to 16 steps.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "Vec<Step>", into = "Vec<Step>")]
 pub(crate) struct Cycle(Vec<Step>);
@@ -94,7 +93,7 @@ impl Cycle {
         &self.0
     }
 
-    /// The curve that every step has, or `None` if the steps have different curves.
+    /// The curve of every step, or `None` if the steps have different curves.
     pub(crate) fn common_curve(&self) -> Option<Ease> {
         let first = self.0[0].curve;
         self.0
@@ -103,8 +102,8 @@ impl Cycle {
             .then_some(first)
     }
 
-    /// Each step as `COLOR`, or as `COLOR:CURVE` if the steps have different curves and this one's
-    /// isn't linear.
+    /// The steps as `COLOR` or `COLOR:CURVE`. If the steps have different curves, every curve that
+    /// isn't linear is included.
     fn step_words(&self) -> Vec<String> {
         let own_curves = self.common_curve().is_none();
         self.0
@@ -134,7 +133,7 @@ impl From<Cycle> for Vec<Step> {
     }
 }
 
-/// How long an effect takes to fade from one color to the next: 0.1 to 60 seconds.
+/// The time that an effect takes to fade from one color to the next, from 0.1 to 60 seconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "f64", into = "f64")]
 pub(crate) struct Period(Duration);
@@ -156,7 +155,7 @@ impl Period {
         }
     }
 
-    /// The period nearest to `time`.
+    /// The allowed period closest to `time`.
     pub(crate) fn clamped(time: Duration) -> Self {
         Period(time).clamp(Period::MIN, Period::MAX)
     }

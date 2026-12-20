@@ -1,4 +1,4 @@
-//! The Unix socket that `kbdrgb` sends its requests to.
+//! The daemon's Unix socket, and the `socket` thread that handles requests from `kbdrgb`.
 
 use std::num::NonZeroUsize;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
@@ -11,8 +11,7 @@ use std::{fs, io};
 use super::lights::{Command, LightsHandle};
 use crate::request::{self, ReadError, Request, Response};
 
-/// The daemon's socket file. Dropping it removes the file, and without the file `kbdrgb` knows
-/// that the daemon isn't running.
+/// The daemon's socket. Dropping it removes the socket file.
 #[derive(Debug)]
 pub(crate) struct Socket {
     listener: UnixListener,
@@ -20,11 +19,10 @@ pub(crate) struct Socket {
 }
 
 impl Socket {
-    /// Creates the socket at `path`, replacing a file that a daemon left there.
+    /// Creates the socket at `path`.
     ///
-    /// `kbdrgb` needs write permission on the socket to connect. The udev rule gives the color
-    /// files the user's own group, so the socket gets the group of `color_file` too. The same user
-    /// can then run `kbdrgb` without root.
+    /// The udev rule sets the group of `color_file` to the user's group. Giving the socket the same
+    /// group lets the user run `kbdrgb` without root.
     pub(crate) fn bind(path: &Path, color_file: &Path) -> io::Result<Self> {
         if let Some(directory) = path.parent() {
             fs::create_dir_all(directory)?;
@@ -47,7 +45,7 @@ impl Socket {
         Ok(socket)
     }
 
-    /// Starts the `socket` thread, which answers one request at a time until the daemon exits.
+    /// Starts the `socket` thread, which handles one request at a time until the daemon exits.
     pub(crate) fn serve(&self, lights: LightsHandle, limits: Limits) -> io::Result<JoinHandle<()>> {
         let listener = self.listener.try_clone()?;
         thread::Builder::new()
@@ -72,17 +70,17 @@ impl Socket {
 
 impl Drop for Socket {
     fn drop(&mut self) {
-        // Nothing can be done about a file that can't be removed, and `kbdrgb` copes with one.
+        // Ignore the error. A leftover socket file does no harm.
         let _ = fs::remove_file(&self.path);
     }
 }
 
-/// How much one `kbdrgb` connection can ask of the daemon.
+/// The limits on one `kbdrgb` connection.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Limits {
-    /// The longest request, in bytes.
+    /// The maximum size of a request, in bytes.
     pub(crate) max_request: NonZeroUsize,
-    /// How long `kbdrgb` gets to send its request.
+    /// The maximum time for a request.
     pub(crate) timeout: Duration,
 }
 
@@ -104,7 +102,8 @@ fn carry_out(request: Request, lights: &LightsHandle) -> Response {
                 actions,
                 new_step: true,
             });
-            // The answer goes out after the colors do, so that a script can rely on them.
+            // Wait for the `lights` thread to run the command, so that the colors have been written
+            // when `kbdrgb` exits. The tests rely on this.
             lights.sync();
             Response::Done
         }
@@ -270,7 +269,7 @@ mod tests {
         let path = directory.path().join("socket");
         let color_file = directory.path().join("color_left");
         fs::write(&color_file, "FFFFFF").unwrap();
-        // Forgetting the socket skips its `Drop`, as a daemon that was killed does.
+        // Forgetting the socket skips its `Drop`, as if the daemon had been killed.
         std::mem::forget(Socket::bind(&path, &color_file).unwrap());
         assert!(path.exists());
         assert!(Socket::bind(&path, &color_file).is_ok());

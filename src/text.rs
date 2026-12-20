@@ -1,4 +1,4 @@
-//! The text syntax of the color dialog and of `kbdrgb zones`: reading it and printing it.
+//! Parses and prints the text syntax of the color dialog and `kbdrgb zones`.
 
 use std::time::Duration;
 
@@ -17,15 +17,15 @@ pub(crate) enum TextError {
     Ease(#[from] NotAnEase),
     #[error("Type a color like FF8800.")]
     NoColor,
-    /// The dialog's text has no `-t`, so it gets its own message for [`ActionError::CurveNeedsTime`].
+    /// Replaces [`ActionError::CurveNeedsTime`], whose message mentions the `-t` option that the
+    /// dialog doesn't have.
     #[error("A curve needs a time to fade over, such as FF8800 2 ease-in.")]
     CurveNeedsTime,
     #[error(transparent)]
     Action(#[from] ActionError),
 }
 
-/// A word of the text. A `COLOR:CURVE` is read as soon as it's seen. Other words wait until the
-/// keyword and the time have been taken from the two ends, and what is left must be colors.
+/// Either a word that hasn't been parsed yet, or a parsed `COLOR:CURVE`.
 enum Item<'a> {
     Word(&'a str),
     Step(Color, Ease),
@@ -38,16 +38,18 @@ pub(crate) fn read(text: &str, target: Target) -> Result<Action, TextError> {
     })
 }
 
-/// Reads `text` as a draft of an action.
+/// Parses `text` into a draft of an action.
 ///
-/// Words are separated by spaces or commas. The first word can be `rainbow`, `pulse` or `cycle` to
+/// Words are separated by spaces or commas. The first word can be `rainbow`, `pulse`, or `cycle` to
 /// start that effect. Otherwise, a single color sets that color, and two or more colors start a
 /// cycle.
 ///
-/// A number at the end is the time, unless it has 6 digits. A 6-digit number is read as a color.
+/// A number at the end is the time, unless it has 6 digits. A 6-digit number is a color.
 ///
-/// A curve on its own can go anywhere, and it applies to every step. If there is more than one, the
-/// last one is used. `COLOR:CURVE` applies only to fading into that color.
+/// A curve on its own can be anywhere in the text, and it applies to every step. If there is more
+/// than one, the last one is used. `COLOR:CURVE` only applies to the fade into that color.
+///
+/// Every other word must be a color.
 pub(crate) fn parse(text: &str) -> Result<Draft, TextError> {
     let mut ease = None;
     let mut items = Vec::new();
@@ -58,7 +60,9 @@ pub(crate) fn parse(text: &str) -> Result<Draft, TextError> {
         } else if let Ok(curve) = token.parse() {
             ease = Some(curve);
         } else if looks_like_a_curve(token) {
-            token.parse::<Ease>()?; // It isn't one, and the error says why.
+            // This always fails, because the same parse failed above. It returns the error that
+            // says why the curve is invalid.
+            token.parse::<Ease>()?;
         } else {
             items.extend(
                 token
@@ -90,7 +94,6 @@ pub(crate) fn parse(text: &str) -> Result<Draft, TextError> {
                 (*word).to_owned()
             };
             items.pop();
-            // A number with too many digits to read is longer than any time that is allowed.
             Some(parse_seconds(&seconds).unwrap_or(Duration::MAX))
         }
         _ => None,
@@ -118,8 +121,7 @@ pub(crate) fn parse(text: &str) -> Result<Draft, TextError> {
     })
 }
 
-/// Whether `token` is made of numbers with three commas between them, as a curve's four
-/// coordinates are.
+/// True if `token` consists of numbers separated by three commas, like the coordinates of a curve.
 fn looks_like_a_curve(token: &str) -> bool {
     token
         .bytes()
@@ -127,21 +129,22 @@ fn looks_like_a_curve(token: &str) -> bool {
         && token.bytes().filter(|&b| b == b',').count() == 3
 }
 
-/// Whether `word` is a number of seconds like `2`, `0.5` or `.5`, and not a 6-digit color.
+/// True if `word` is a number of seconds, like `2`, `0.5`, or `.5`. A 6-digit number is a color,
+/// not a time.
 fn looks_like_a_time(word: &str) -> bool {
     let is_digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
     let (whole, fraction) = word.split_once('.').unwrap_or(("", word));
     word.len() != 6 && is_digits(whole) && is_digits(fraction) && !fraction.is_empty()
 }
 
-/// Prints `setting` the way [`parse`] reads it.
+/// Prints `setting` in the syntax that [`parse`] accepts.
 pub(crate) fn describe(setting: &Setting) -> String {
     let effect = match setting {
         Setting::Color(color) => return color.to_string(),
         Setting::Effect(effect) => effect,
     };
     let pattern = &effect.pattern;
-    // Two or more colors are a cycle without the word.
+    // A cycle doesn't need a keyword, because two or more colors are always parsed as a cycle.
     let mut words = match pattern {
         Pattern::Cycle(_) => vec![],
         Pattern::Rainbow { .. } | Pattern::Pulse { .. } => vec![pattern.name().to_owned()],
@@ -248,7 +251,8 @@ mod tests {
         assert!(error.contains(reason), "{text:?} gave {error:?}");
     }
 
-    /// The setting that `text` asks for, with `period` where the text gives no time.
+    /// Parses `text` into a setting. If `text` contains an effect without a time, the effect's
+    /// period is `period`.
     fn setting(text: &str, period: &str) -> Setting {
         match read(text, LEFT).unwrap().change {
             Change::Color { color, .. } => Setting::Color(color),

@@ -1,13 +1,12 @@
-//! The daemon's log, which goes to standard error for systemd's journal to collect.
+//! The daemon's log. It is written to stderr, which systemd sends to the journal.
 
 use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
-/// Writes each log line to standard error. Under systemd, each line starts with its level in the
-/// form that the journal reads, such as `<4>` for a warning, so that
-/// `journalctl -u kbd-rgb -p warning` can pick lines by level.
+/// Writes log lines to stderr. Under systemd, each line starts with its level, such as `<4>` for a
+/// warning, so that `journalctl -p` can filter lines by level.
 struct Journal {
     under_systemd: bool,
 }
@@ -24,7 +23,7 @@ impl Log for Journal {
                 &record.args().to_string(),
                 self.under_systemd,
             );
-            // A log line that can't be written is lost. It must never stop the daemon.
+            // Ignore write errors, because a failed log write must not stop the daemon.
             let _ = io::stderr().lock().write_all(text.as_bytes());
         }
     }
@@ -32,8 +31,8 @@ impl Log for Journal {
     fn flush(&self) {}
 }
 
-/// `message` as log lines. The journal reads the level from the start of each line, so every line
-/// of a message that has several gets one.
+/// Splits `message` into log lines. Under systemd, every line starts with the level, because the
+/// journal reads the level of each line separately.
 fn lines(level: Level, message: &str, under_systemd: bool) -> String {
     let prefix = match (under_systemd, level) {
         (true, Level::Error) => "<3>",
@@ -46,7 +45,7 @@ fn lines(level: Level, message: &str, under_systemd: bool) -> String {
     };
     let mut text = String::new();
     for (number, line) in message.lines().enumerate() {
-        // In a terminal, the level only needs saying once.
+        // In a terminal, only the first line starts with the level.
         if under_systemd || number == 0 {
             text.push_str(prefix);
         }
@@ -56,9 +55,9 @@ fn lines(level: Level, message: &str, under_systemd: bool) -> String {
     text
 }
 
-/// Whether standard error goes to the journal. systemd sets `JOURNAL_STREAM` to the device and
-/// inode numbers of the stream that it connected to the journal. Programs that a service starts
-/// inherit the variable, so it only means something if the numbers are those of standard error.
+/// True if stderr goes to the journal. systemd sets `JOURNAL_STREAM` to the device and inode
+/// numbers of the journal's stream. Child processes inherit this variable, so its numbers must be
+/// compared with those of stderr.
 fn stderr_is_the_journal() -> bool {
     let Some(stream) = std::env::var_os("JOURNAL_STREAM") else {
         return false;

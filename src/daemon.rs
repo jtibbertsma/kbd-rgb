@@ -1,25 +1,24 @@
-//! The daemon, which runs in the background as root and controls the keyboard lights on a
-//! System76 laptop, through the color files of System76's `system76` driver.
+//! The daemon runs as root in the background, and controls the keyboard's colors through the color
+//! files of System76's `system76` driver.
 //!
-//! To catch the Menu-key combos, the daemon grabs a keyboard: the built-in one by default, or
-//! another device named by the `device` setting, such as a key remapper's virtual keyboard. Keys
-//! that aren't part of a combo go on to the desktop through the daemon's own virtual keyboard.
+//! The daemon grabs a keyboard to detect the mod key combos. The default is the built-in keyboard.
+//! The `device` setting can name another device, such as a key remapper's virtual keyboard. Keys
+//! that aren't part of a combo are forwarded to the desktop through the daemon's own virtual
+//! keyboard.
 //!
-//! Since typing on that keyboard passes through the daemon, a hang in the daemon would stall
-//! typing. So the main thread, which forwards the keys, never waits on anything slow. It decides
-//! what a key means with `Interpreter`, which only returns what to do, and it hands the slow work
-//! to other threads:
+//! Everything typed on the grabbed keyboard goes through the main thread, so typing would stall if
+//! the main thread blocked. `Interpreter` decides what each key does, and slow work is sent to
+//! other threads. Each thread is in the module with the same name:
 //!
-//! - The `lights` thread owns the lights. It applies changes, writes colors to the keyboard, and
-//!   draws fade frames. The `lights` module has it.
-//! - The `socket` thread answers the `kbdrgb` command. The `socket` module has it.
-//! - A `dialog` thread shows the color dialog and waits for the user to type in it. The `dialog`
-//!   module has it.
-//! - The `sleep` thread learns from logind when the system is about to sleep and when it has woken
-//!   up. The main thread releases the keyboard in between. The `sleep` module has it.
+//! - The `lights` thread changes the colors and writes them to the keyboard.
+//! - The `socket` thread handles requests from the `kbdrgb` command.
+//! - The `dialog` thread opens the color dialog and waits for the user's input.
+//! - The `sleep` thread receives a signal from logind before the system sleeps and after it wakes
+//!   up. The main thread keeps the keyboard released while the system sleeps.
 //!
-//! The colors can be changed in three ways: Menu-key combos, the `kbdrgb` command, and the color
-//! dialog. Each of them produces an `Action` and sends it to the `lights` thread.
+//! Mod key combos, the `kbdrgb` command, and the color dialog all change the colors by sending a
+//! `Command` to the `lights` thread. `Command::Run` contains the `Action`s that set a color or
+//! start an effect.
 
 pub(crate) mod config;
 pub(crate) mod desktop;
@@ -58,14 +57,16 @@ use self::lights::state::State;
 use self::lights::store::Store;
 use self::lights::{Command, Lights, LightsHandle};
 use self::problem::Problem;
-use self::sleep::{News, Watch};
+use self::sleep::{News, Watcher};
 use self::socket::{Limits, Socket};
 use crate::leds::LedFiles;
 use crate::zone::{Target, Zone};
 
-/// Control the keyboard's colors on a System76 laptop. The kbd-rgb service runs this as root.
 #[derive(Debug, Parser)]
-#[command(name = "kbd-rgb-daemon")]
+#[command(
+    name = "kbd-rgb-daemon",
+    about = "Control the keyboard's colors on a System76 laptop. The kbd-rgb service runs this as root"
+)]
 struct Arguments {
     /// The settings file
     #[arg(long, value_name = "PATH", default_value = config::DEFAULT_PATH)]
@@ -75,7 +76,7 @@ struct Arguments {
     check: bool,
 }
 
-/// Runs the daemon until it is told to stop or can't go on.
+/// Runs the daemon until it receives a stop signal or fails.
 #[must_use]
 pub fn main() -> ExitCode {
     let arguments = Arguments::parse();
@@ -87,7 +88,6 @@ pub fn main() -> ExitCode {
         Err(error) => {
             log::error!("{error}");
             if !arguments.check {
-                // The file that failed to load may be the one that says where problems go.
                 report(
                     &Problem::BadSettings(error.summary()),
                     &System::default(),
@@ -104,7 +104,7 @@ pub fn main() -> ExitCode {
         } else {
             format!("There is no {path}, so the defaults apply.")
         };
-        // Nothing can be done if standard output is closed.
+        // Ignore write errors, because there is nowhere else to print the message.
         let _ = writeln!(std::io::stdout(), "{found}");
         return ExitCode::SUCCESS;
     }
@@ -139,25 +139,23 @@ fn report(problem: &Problem, system: &System, desktop: &dyn Desktop) {
     problem::report(problem, &system.problem_file, system.report_after, desktop);
 }
 
-/// Sets everything up, then forwards keys until a signal asks the daemon to stop. Everything is
-/// taken down again when this returns, in the reverse order: each value gives back what it holds
-/// when it is dropped.
+/// Sets up the daemon, then forwards keys until a stop signal arrives.
 fn run(config: &Config, keyboard_path: &Path, desktop: &Arc<dyn Desktop>) -> anyhow::Result<()> {
     let system = &config.system;
     let now = Instant::now();
     let leds = LedFiles::new(&system.led);
-    // From here on, a signal asks the main loop to stop, so that everything below is taken down
-    // in order.
+    // From here on, a signal stops the main loop instead of killing the process, so that the color
+    // dialog is closed and the socket file is removed.
     let stop = stop_signals(&[signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT])
         .context("can't watch for signals")?;
 
     let store = Store::new(&system.state_file);
-    let white = config.palette.colors[0];
-    let scene = store.load(white);
+    let default_color = config.palette.colors[0];
+    let scene = store.load(default_color);
     let mut state = State::new(
         scene,
         clock_zero(),
-        white,
+        default_color,
         config.undo_depth,
         config.caps.clone(),
         config.effects(),
@@ -182,8 +180,8 @@ fn run(config: &Config, keyboard_path: &Path, desktop: &Arc<dyn Desktop>) -> any
     let name = device.name().unwrap_or("unnamed").to_owned();
     let virtual_keyboard = Uinput::create(&system.virtual_name, &Features::of(&device))
         .context("can't create the virtual keyboard")?;
-    // The desktop needs a moment to find the virtual keyboard. Keys that are passed on before then
-    // would be lost, so the main loop only starts, and grabs the keyboard, after this.
+    // The desktop takes a moment to detect the virtual keyboard, and it would miss any keys
+    // forwarded before then. Wait before the main loop starts and grabs the keyboard.
     thread::sleep(Duration::from_millis(500));
     let forwarding = virtual_keyboard
         .path()
@@ -212,12 +210,11 @@ fn run(config: &Config, keyboard_path: &Path, desktop: &Arc<dyn Desktop>) -> any
     forwarder.run(stop.as_fd(), system.stable_after, recovered)
 }
 
-/// The moment that the monotonic clock counts from, which is when the machine started. Effects
-/// count from here, so an effect that was saved carries on in step when the daemon restarts.
+/// The zero point of the monotonic clock, which is when the machine booted. Effects are timed from
+/// this point, so a saved effect continues at the same position after the daemon restarts.
 fn clock_zero() -> Instant {
-    // `Instant` is a reading of the same clock, so taking the clock's reading away from the
-    // present gives the clock's zero. If either step fails, the daemon's start serves instead,
-    // and effects still stay in step with each other.
+    // `CLOCK_MONOTONIC` is the time since boot, so subtracting it from the current time gives the
+    // boot time.
     let now = Instant::now();
     nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC)
         .ok()
@@ -225,8 +222,8 @@ fn clock_zero() -> Instant {
         .unwrap_or(now)
 }
 
-/// A stream that has something to read once the daemon gets one of `signals`, so that the main
-/// loop can wait for a signal the same way it waits for keys.
+/// A stream that becomes readable when the daemon receives one of `signals`. This lets the main
+/// loop poll for signals and keys together.
 fn stop_signals(signals: &[i32]) -> std::io::Result<UnixStream> {
     let (stop, signalled) = UnixStream::pair()?;
     for &signal in signals {
@@ -235,36 +232,35 @@ fn stop_signals(signals: &[i32]) -> std::io::Result<UnixStream> {
     Ok(stop)
 }
 
-/// Whether the daemon has the keyboard grabbed.
+/// The state of the keyboard grab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Grab {
     Held,
-    /// The system is about to sleep, so the desktop gets the keys straight from the keyboard.
+    /// The system is about to sleep, and the desktop receives keys directly from the keyboard.
     Released,
-    /// The daemon has started or the system has woken up, and the daemon grabs the keyboard once no
-    /// key is down.
+    /// The daemon has started or the system has woken up. The daemon will grab the keyboard once no
+    /// keys are pressed.
     Waiting,
 }
 
-/// The main loop and what it works with.
 struct Forwarder<K, V> {
     keyboard: K,
     grab: Grab,
     virtual_keyboard: V,
-    /// The keys that are down on the virtual keyboard.
+    /// The keys that are pressed on the virtual keyboard.
     pressed: BTreeSet<KeyCode>,
-    sleep: Watch,
+    sleep: Watcher,
     interpreter: Interpreter,
     lights: LightsHandle,
     desktop: Arc<dyn Desktop>,
     palette: Palette,
-    /// The color dialog that is open. Storing a new one here closes the old one.
+    /// The open color dialog. Replacing it closes the dialog.
     dialog: Option<DialogHandle>,
 }
 
 impl<K: Keyboard, V: VirtualKeyboard> Forwarder<K, V> {
-    /// Forwards keys until `stop` has something to read. Once this has run for `stable_after`, it
-    /// calls `on_stable`, which is when a problem from an earlier start is taken to be over.
+    /// Forwards keys until `stop` becomes readable. After it has run for `stable_after`, it calls
+    /// `on_stable`, which clears any problem from an earlier start.
     fn run(
         &mut self,
         stop: BorrowedFd<'_>,
@@ -277,7 +273,7 @@ impl<K: Keyboard, V: VirtualKeyboard> Forwarder<K, V> {
                 self.try_grab()?;
             }
             let timeout = match &stable {
-                // The extra millisecond makes up for the timeout being rounded down.
+                // Add a millisecond, because the timeout is rounded down.
                 Some((at, _)) => {
                     let wait =
                         at.saturating_duration_since(Instant::now()) + Duration::from_millis(1);
@@ -297,7 +293,8 @@ impl<K: Keyboard, V: VirtualKeyboard> Forwarder<K, V> {
                 Err(Errno::EINTR) => continue,
                 Err(error) => return Err(error).context("can't wait for key events"),
             }
-            // An error on a device also counts, so that reading it reports the error.
+            // `any()` is also true if a file descriptor has an error, and then reading from it
+            // returns the error.
             let [keys, leds, sleep, stopping] = waiting.map(|fd| fd.any().unwrap_or(true));
             if stopping {
                 return Ok(());
@@ -308,7 +305,7 @@ impl<K: Keyboard, V: VirtualKeyboard> Forwarder<K, V> {
             if keys && self.grab == Grab::Held {
                 self.forward_keys(Instant::now())?;
             } else if keys {
-                // The desktop got these events too, so they aren't passed on.
+                // The desktop received these events directly, so they aren't forwarded.
                 self.keyboard.read().context("can't read the keyboard")?;
             }
             if leds {
@@ -327,7 +324,8 @@ impl<K: Keyboard, V: VirtualKeyboard> Forwarder<K, V> {
         let mut forwarded = Vec::with_capacity(events.len());
         for event in events {
             match event.destructure() {
-                // A raw scancode comes with each key event, and the desktop only uses the key event.
+                // Don't forward scancodes. The desktop doesn't use them, and the daemon may swallow
+                // the key that a scancode belongs to.
                 EventSummary::Misc(..) => {}
                 EventSummary::Key(_, key, value) => {
                     let press = Press::from_value(value);
@@ -346,7 +344,7 @@ impl<K: Keyboard, V: VirtualKeyboard> Forwarder<K, V> {
         self.write(&forwarded)
     }
 
-    /// Writes `events` to the virtual keyboard, and keeps track of which keys are down on it.
+    /// Writes `events` to the virtual keyboard, and keeps track of which keys are pressed on it.
     fn write(&mut self, events: &[InputEvent]) -> anyhow::Result<()> {
         if events.is_empty() {
             return Ok(());
@@ -375,7 +373,7 @@ impl<K: Keyboard, V: VirtualKeyboard> Forwarder<K, V> {
                     self.release()?;
                 }
                 self.grab = Grab::Released;
-                // The system can sleep now that the keyboard is released.
+                // The keyboard is released, so let the system sleep.
                 drop(lock);
             }
             (News::Wake, Grab::Released) => self.grab = Grab::Waiting,
@@ -384,8 +382,8 @@ impl<K: Keyboard, V: VirtualKeyboard> Forwarder<K, V> {
         Ok(())
     }
 
-    /// Gives the keyboard back to the desktop. The keys that are down come up on the virtual
-    /// keyboard first, because the daemon won't see the user let go of them.
+    /// Releases the keyboard. Any pressed keys are released on the virtual keyboard first, because
+    /// the daemon won't receive their release events.
     fn release(&mut self) -> anyhow::Result<()> {
         let mut events: Vec<InputEvent> =
             self.pressed.iter().map(|&key| key_event(key, 0)).collect();
@@ -401,8 +399,8 @@ impl<K: Keyboard, V: VirtualKeyboard> Forwarder<K, V> {
         Ok(())
     }
 
-    /// Grabs the keyboard if no key is down. If one is, its release wakes the main loop, which
-    /// tries again.
+    /// Grabs the keyboard if no keys are pressed. Otherwise, the main loop tries again when a key
+    /// is released.
     fn try_grab(&mut self) -> anyhow::Result<()> {
         let grabbed = self
             .keyboard
@@ -415,8 +413,8 @@ impl<K: Keyboard, V: VirtualKeyboard> Forwarder<K, V> {
         Ok(())
     }
 
-    /// Reads what the desktop sent to the virtual keyboard, which is how the daemon learns that
-    /// caps lock was turned on or off.
+    /// Reads the events that the desktop sent to the virtual keyboard, to detect when caps lock is
+    /// turned on or off.
     fn read_leds(&mut self) -> anyhow::Result<()> {
         let events = self
             .virtual_keyboard
@@ -433,7 +431,7 @@ impl<K: Keyboard, V: VirtualKeyboard> Forwarder<K, V> {
     fn open_dialog(&mut self, target: Target) {
         log::info!("color dialog for {target}");
         let (lights, desktop) = (self.lights.clone(), Arc::clone(&self.desktop));
-        // Dropping the old handle first closes the old dialog before the new one opens.
+        // Close the old dialog before the new one opens.
         self.dialog = None;
         self.dialog = match dialog::open(target, lights, desktop, self.palette.clone()) {
             Ok(dialog) => Some(dialog),
@@ -458,7 +456,7 @@ fn key_event(key: KeyCode, value: i32) -> InputEvent {
     InputEvent::new(EventType::KEY.0, key.code(), value)
 }
 
-/// The event that ends a group of events, which the desktop then acts on.
+/// The event that marks the end of a group of events.
 fn sync_report() -> InputEvent {
     InputEvent::new(EventType::SYNCHRONIZATION.0, 0, 0)
 }
@@ -475,8 +473,8 @@ mod tests {
     use super::*;
     use crate::testing::{FakeDesktop, FakeLeds, wait_for};
 
-    /// A fake input device. A test pushes events for the daemon to read, and looks at the events
-    /// the daemon wrote. It is backed by a real socket, so that polling it really waits.
+    /// A fake input device. Tests push events for the daemon to read, and check the events that the
+    /// daemon wrote. It uses a real socket, so that it can be polled.
     #[derive(Clone)]
     struct FakeDevice {
         shared: Arc<Shared>,
@@ -525,7 +523,7 @@ mod tests {
             (&self.shared.wake).write_all(b"x").unwrap();
         }
 
-        /// Makes the next read fail, as reading a device that was unplugged does.
+        /// Makes the next read return an error, as if the device had been disconnected.
         fn unplug(&self) {
             self.shared.gone.store(true, Ordering::Relaxed);
             (&self.shared.wake).write_all(b"x").unwrap();
@@ -539,7 +537,7 @@ mod tests {
             wait_for(|| self.shared.to_read.lock().unwrap().is_empty());
         }
 
-        /// The key events that were written, each as the key's name and the event's value.
+        /// The key events that were written. Each one is a key name and an event value.
         fn written_keys(&self) -> Vec<(String, i32)> {
             let written = self.shared.written.lock().unwrap();
             written
@@ -609,7 +607,8 @@ mod tests {
         }
     }
 
-    /// One key event as the kernel sends it: a scancode, the key, and a report.
+    /// The events that the kernel sends when a key changes: a scancode, the key event, and a sync
+    /// report.
     fn key(key: KeyCode, value: i32) -> [InputEvent; 3] {
         [
             InputEvent::new(EventType::MISC.0, 4, 99),
@@ -628,7 +627,7 @@ mod tests {
         InputEvent::new(EventType::LED.0, led.0, i32::from(on))
     }
 
-    /// The main loop on a thread of its own, with fake devices, fake LEDs, and a fake desktop.
+    /// The main loop, running on its own thread with fake devices, fake LEDs, and a fake desktop.
     struct Fixture {
         keyboard: FakeDevice,
         virtual_keyboard: FakeDevice,
@@ -662,13 +661,13 @@ mod tests {
             let desktop = Arc::new(FakeDesktop::default());
             let stable = Arc::new(AtomicBool::new(false));
             let (stop, stopped) = UnixStream::pair().unwrap();
-            let (sleep, watch) = sleep::channel().unwrap();
+            let (sleep, watcher) = sleep::channel().unwrap();
             let mut forwarder = Forwarder {
                 keyboard: keyboard.clone(),
                 grab: Grab::Waiting,
                 virtual_keyboard: virtual_keyboard.clone(),
                 pressed: BTreeSet::new(),
-                sleep: watch,
+                sleep: watcher,
                 interpreter: Interpreter::new(config.mod_key.0, config.palette.colors),
                 lights,
                 desktop: desktop.clone(),
@@ -709,7 +708,7 @@ mod tests {
             wait_for(|| self.leds.colors() == expected);
         }
 
-        /// Says that the system is about to sleep, and waits until the main loop lets it.
+        /// Signals that the system is about to sleep, and waits until the main loop allows it.
         fn fall_asleep(&self) {
             let (lock, mut unlocked) = UnixStream::pair().unwrap();
             unlocked
@@ -772,7 +771,7 @@ mod tests {
             .virtual_keyboard
             .push([led(LedCode::LED_CAPSL, true)]);
         wait_for(|| fixture.leds.colors()[0] == "FF0000");
-        // Num lock changing doesn't turn the indicator off.
+        // A num lock change doesn't turn the indicator off.
         fixture
             .virtual_keyboard
             .push([led(LedCode::LED_NUML, false)]);
@@ -839,7 +838,7 @@ mod tests {
     fn the_keyboard_is_released_while_the_system_sleeps() {
         let fixture = Fixture::new();
         fixture.fall_asleep();
-        // The desktop gets this key from the keyboard itself.
+        // The desktop receives this key directly from the keyboard.
         fixture.keyboard.push(typed(&[K::KEY_A]));
         fixture.keyboard.wait_until_read();
         fixture.wake_up();
@@ -875,7 +874,7 @@ mod tests {
             .last()
             .unwrap();
         assert_eq!(last.event_type(), EventType::SYNCHRONIZATION);
-        // Letting go of them later doesn't bring them up a second time.
+        // Releasing the keys later doesn't release them again on the virtual keyboard.
         fixture.keyboard.push(key(K::KEY_A, 0));
         fixture.keyboard.push(key(K::KEY_LEFTCTRL, 0));
         fixture.keyboard.wait_until_read();
@@ -942,7 +941,7 @@ mod tests {
 
     #[test]
     fn a_signal_makes_the_stop_stream_readable() {
-        // SIGUSR1 stands in for SIGTERM, which the test program needs for itself.
+        // Use SIGUSR1 instead of SIGTERM, because the test program needs SIGTERM for itself.
         let mut stop = stop_signals(&[signal_hook::consts::SIGUSR1]).unwrap();
         stop.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         signal_hook::low_level::raise(signal_hook::consts::SIGUSR1).unwrap();

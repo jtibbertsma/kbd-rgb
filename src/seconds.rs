@@ -1,10 +1,9 @@
-//! Decimal numbers as the user types them, and lengths of time in decimal seconds.
+//! Parses and prints decimal numbers and times in seconds.
 
 use std::time::Duration;
 
-/// Reads an unsigned decimal like `2` or `0.5`, with up to 6 digits on each side of the point.
-/// Unlike `str::parse::<f64>`, it rejects signs, exponents, `inf` and `nan`, which times, settings
-/// and curve points never need.
+/// Parses an unsigned decimal like `2` or `0.5`, with up to 6 digits on each side of the decimal
+/// point. Unlike `str::parse::<f64>`, it rejects signs, exponents, `inf`, and `nan`.
 pub(crate) fn parse_decimal(text: &str) -> Option<f64> {
     let (whole, fraction) = match text.split_once('.') {
         Some((whole, fraction)) => (whole, Some(fraction)),
@@ -19,13 +18,14 @@ pub(crate) fn parse_decimal(text: &str) -> Option<f64> {
     }
 }
 
-/// Prints a number with up to 6 significant digits and no trailing zeros, like `%g` in C. For
-/// example, 2.0 prints as `2` and 2/3 prints as `0.666667`.
+/// Prints a number with up to 6 significant digits and no trailing zeros. For example, 2/3 is
+/// printed as `0.666667`.
 pub(crate) fn format_decimal(number: f64) -> String {
     if number == 0.0 {
         return "0".to_owned();
     }
-    // Scientific notation gives the exponent after rounding to 6 significant digits.
+    // Round to 6 significant digits before reading the exponent, because rounding can change it.
+    // For example, 999999.5 is rounded to 1000000.
     let scientific = format!("{number:.5e}");
     let (mantissa, exponent) = scientific
         .split_once('e')
@@ -52,7 +52,7 @@ pub(crate) fn format_decimal(number: f64) -> String {
     }
 }
 
-/// Reads a length of time in decimal seconds, like `2` or `0.5`.
+/// Parses a time in seconds, like `2` or `0.5`.
 pub(crate) fn parse_seconds(text: &str) -> Option<Duration> {
     parse_decimal(text).map(Duration::from_secs_f64)
 }

@@ -1,3 +1,12 @@
+//! Interprets the keys pressed while the mod key is held. The default mod key is Menu.
+//!
+//! - Most keys select the zone closest to them, and Space selects the whole keyboard. Pressing the
+//!   same key again opens the color dialog.
+//! - A digit sets the selected zone to a color from the palette. If no zone is selected, it sets
+//!   the whole keyboard.
+//! - Pressing two or more digits while the zone key is held starts a cycle of those colors.
+//! - Backspace undoes the last change, and Shift+Backspace redoes it.
+
 use std::collections::HashSet;
 use std::time::Instant;
 
@@ -14,7 +23,7 @@ use crate::zone::{Target, Zone};
 pub(crate) enum Press {
     Down,
     Up,
-    /// The kernel sends this again and again while a key is held.
+    /// The kernel sends this repeatedly while a key is held.
     Repeat,
 }
 
@@ -30,51 +39,50 @@ impl Press {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Instruction {
-    /// Pass the event on to the desktop.
     Forward,
-    /// Press and release this key on the virtual keyboard.
     Tap(KeyCode),
     Lights(Command),
     OpenDialog(Target),
 }
 
-/// The zone key that was pressed while Menu is held.
+/// The zone selected while the mod key is held.
 #[derive(Debug)]
 struct Selection {
     target: Target,
-    /// The zone key, or Space.
+    /// The key that selected the zone. Space selects the whole keyboard.
     key: KeyCode,
-    /// Whether that key is still down. While it is, digits add colors to a cycle.
+    /// This is true while `key` is held. Digits pressed during this time add colors to a cycle.
     held: bool,
-    /// Each color picked while the key was down, with when its digit was pressed.
+    /// The colors picked while `key` was held, and the time when each digit was pressed.
     picks: Vec<(Color, Instant)>,
-    /// Whether pressing the key again opens the dialog. Picking a cycle turns this off.
+    /// If this is true, pressing `key` again opens the dialog. Picking a cycle sets it to false.
     reopen: bool,
 }
 
-/// What has happened since the Menu key went down.
+/// Handles key presses while the mod key is held.
 #[derive(Debug, Default)]
 struct Hold {
-    /// Whether another key was pressed. If none was, letting go of Menu taps the real Menu key.
+    /// This is true if another key was pressed during the hold. If it's false when the mod key is
+    /// released, the daemon sends a normal press of the mod key.
     used: bool,
-    /// Whether a change has started this hold's undo step. Everything until Menu is let go is one
-    /// undo step.
+    /// This is true once a change has started an undo step. All changes during one hold of the mod
+    /// key are in the same undo step.
     stepped: bool,
     selection: Option<Selection>,
 }
 
-/// Turns key events into what to do about them. It does nothing itself: [`Interpreter::interpret`]
-/// returns the instructions, and the main loop carries them out.
+/// Converts key events into instructions. [`Interpreter::interpret`] returns the instructions, and
+/// the main loop runs them.
 #[derive(Debug)]
 pub(crate) struct Interpreter {
-    /// The key to hold for the combos.
+    /// The configured modifier key.
     mod_key: KeyCode,
     palette: [Color; 10],
-    /// `Some` while the Menu key is down.
+    /// This is `None` while the mod key isn't held.
     hold: Option<Hold>,
-    /// Keys whose press wasn't passed on, so their repeats and release aren't passed on either.
+    /// Keys whose press wasn't forwarded. Their repeat and release events aren't forwarded either.
     swallowed: HashSet<KeyCode>,
-    /// The Shift keys that are down, for Menu+Shift+Backspace.
+    /// The Shift keys that are pressed. Shift changes Backspace from undo to redo.
     shifts: HashSet<KeyCode>,
 }
 
@@ -89,8 +97,8 @@ impl Interpreter {
         }
     }
 
-    /// Forgets every key that is down, as if each had never been pressed. The main loop does this
-    /// when it releases the keyboard, because it won't see those keys come up.
+    /// Clears the state of every key. This is needed when the keyboard is released, because later
+    /// key events don't reach the interpreter.
     pub(crate) fn reset(&mut self) {
         self.hold = None;
         self.swallowed.clear();
@@ -103,7 +111,7 @@ impl Interpreter {
         press: Press,
         now: Instant,
     ) -> Vec<Instruction> {
-        // The Shift keys are tracked whether or not the desktop gets them.
+        // Track the Shift keys even if they aren't forwarded.
         if matches!(key, KeyCode::KEY_LEFTSHIFT | KeyCode::KEY_RIGHTSHIFT) {
             if press == Press::Up {
                 self.shifts.remove(&key);
@@ -134,9 +142,10 @@ impl Interpreter {
                 vec![]
             }
             Press::Up => match self.hold.take() {
-                // A tap of Menu on its own is the real Menu key.
+                // No other key was pressed, so send a normal press of the mod key.
                 Some(hold) if !hold.used => vec![Instruction::Tap(self.mod_key)],
-                // Menu may be let go before the zone key. What was picked still becomes a cycle.
+                // If the mod key is released before the zone key, the picked colors still become a
+                // cycle.
                 Some(mut hold) => hold.finish_cycle(),
                 None => vec![],
             },
@@ -149,7 +158,7 @@ impl Interpreter {
             return vec![];
         }
         self.swallowed.remove(&key);
-        // Letting go of the zone key turns the colors picked while it was held into a cycle.
+        // Releasing the zone key turns the picked colors into a cycle.
         match &mut self.hold {
             Some(Hold {
                 selection: Some(selection),
@@ -174,7 +183,7 @@ impl Hold {
         self.used = true;
         if key == KeyCode::KEY_BACKSPACE {
             self.selection = None;
-            self.stepped = false; // A change after this is a new undo step.
+            self.stepped = false;
             let command = if shifted {
                 Command::Redo
             } else {
@@ -192,7 +201,8 @@ impl Hold {
             return vec![Instruction::OpenDialog(selection.target)];
         }
         if let Some(target) = zone_of(key) {
-            // A new zone key may arrive while the last one is still held.
+            // If the previous zone key is still held, finish its cycle before the selection is
+            // replaced.
             let finished = self.finish_cycle();
             log::debug!("selected {target}");
             self.selection = Some(Selection {
@@ -208,9 +218,9 @@ impl Hold {
         vec![]
     }
 
-    /// A digit set `color`. Digits only ever set colors. They never select a zone.
+    /// The instruction that sets `color` after a digit is pressed.
     fn pick(&mut self, color: Color, now: Instant) -> Instruction {
-        // With no zone selected, a digit colors the whole keyboard.
+        // If no zone is selected, the digit sets the color of the whole keyboard.
         let target = self
             .selection
             .as_ref()
@@ -240,8 +250,8 @@ impl Hold {
 }
 
 impl Selection {
-    /// Turns the colors picked while the zone key was held into a cycle. The time between the
-    /// first two picks is how long each color lasts. Fewer than two picks make no cycle.
+    /// Turns the colors picked while the zone key was held into a cycle. Each color lasts for the
+    /// time between the first two picks. Returns `None` if fewer than two colors were picked.
     fn finish_cycle(&mut self) -> Option<Instruction> {
         let picks = std::mem::take(&mut self.picks);
         let &[(_, first), (_, second), ..] = &picks[..] else {
@@ -256,7 +266,7 @@ impl Selection {
             .collect();
         let pattern = Pattern::Cycle(Cycle::new(steps).ok()?);
         let period = Period::clamped(second.saturating_duration_since(first));
-        // Pressing the zone key again starts over. It doesn't open the dialog.
+        // Pressing the zone key again starts a new selection instead of opening the dialog.
         self.reopen = false;
         let change = Change::Effect {
             pattern,
@@ -267,10 +277,9 @@ impl Selection {
             target: self.target,
             change,
         }];
-        // The digits that picked the colors started the undo step.
         Some(Instruction::Lights(Command::Run {
             actions,
-            new_step: false,
+            new_step: false, // The first digit already started the undo step.
         }))
     }
 }
@@ -292,8 +301,8 @@ fn digit(key: KeyCode) -> Option<usize> {
     Some(digit)
 }
 
-/// The zone that a key is in on the Serval WS serw14, or the whole keyboard for Space. Zones
-/// blend into each other, so this only needs to be close.
+/// The zone that `key` selects, or the whole keyboard for Space. The zones can be approximate,
+/// because neighboring zones blend together.
 fn zone_of(key: KeyCode) -> Option<Target> {
     use KeyCode as K;
     let zone = match key {
@@ -415,9 +424,15 @@ mod tests {
             }
         }
 
-        /// Feeds key events to the interpreter and returns every instruction, as text. In `events`,
-        /// `Q+` is Q going down, `Q-` is Q coming up, `Q` is both, and `Q*` is a repeat. `M` is the
-        /// Menu key, and `~1.5` waits 1.5 seconds.
+        /// Sends key events to the interpreter, and returns every instruction as text. `events` has
+        /// this syntax:
+        ///
+        /// - `Q+` presses Q.
+        /// - `Q-` releases Q.
+        /// - `Q` presses and releases Q.
+        /// - `Q*` repeats Q.
+        /// - `M` is the Menu key.
+        /// - `~1.5` waits 1.5 seconds.
         fn press(&mut self, events: &str) -> Vec<String> {
             let mut instructions = Vec::new();
             for event in events.split_whitespace() {
@@ -784,7 +799,8 @@ mod tests {
             instructions.iter().map(describe).collect::<Vec<_>>(),
             ["new step: color -z all FFFF00"]
         );
-        // With another key to hold, Menu is a zone key like its neighbors.
+        // Menu isn't the mod key in this test, so pressing it while the mod key is held selects a
+        // zone.
         assert_eq!(
             interpreter.interpret(KeyCode::KEY_COMPOSE, Press::Down, now),
             []
