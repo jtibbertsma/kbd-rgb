@@ -109,10 +109,12 @@ Hold **Menu** (the key between right Alt and right Ctrl) and:
 
 | Press | Effect |
 |---|---|
-| Any letter, symbol, F-key, or numpad key | Select that key's zone |
+| Any letter, symbol (except **-** and **=**), F-key, or numpad key | Select that key's zone |
 | **Space** | Select the whole keyboard |
 | **0–9** (top row) | Set the selected zone's [color](#palette). With nothing selected, colors the whole keyboard |
 | **0–9** while still holding the zone key | Build a cycle through those colors |
+| **=** | Make the selected zone's effect faster. With nothing selected, changes every effect |
+| **-** | Make the selected zone's effect slower. With nothing selected, changes every effect |
 | The same key twice | Open the [color dialog](#color-dialog) for that zone. Space twice opens it for the whole keyboard |
 | **Backspace** | Undo |
 | **Shift + Backspace** | Redo |
@@ -120,10 +122,14 @@ Hold **Menu** (the key between right Alt and right Ctrl) and:
 The zone stays selected while you hold Menu, so you can try several colors in a row. Tapping Menu on its
 own still opens the context menu.
 
-**Cycles:** keep holding the zone key and press two or more numbers, then let go of the zone key. The
-time between your first two numbers sets how long each color lasts. For example, Menu + hold **Q** +
-**1**, (wait a second) **3**, **7**, then let go of **Q**: the left zone cycles red, yellow, blue, a
-second per color.
+**Cycles:** keep holding the zone key and press two or more numbers, then let go of the zone key. For
+example, Menu + hold **Q** + **1**, **3**, **7**, then let go of **Q**: the left zone cycles red,
+yellow, blue. Each color lasts one second, unless you change the `[cycle]` [setting](#settings).
+
+**Speed:** while you still hold Menu, press **=** to make the effect faster or **-** to make it slower.
+Each press changes the time per color by a factor of 1.25, from 0.1 to 60 seconds. This also works on
+rainbows, pulses, and effects that you started earlier: hold Menu, press a key in the zone, then press
+**=** or **-**.
 
 **Undo** goes back through the last 100 changes, from Menu combos, the dialog, or `kbdrgb`. Everything
 in one hold of Menu is one change, and so is one `kbdrgb` command. A timed effect (`--for`) is never

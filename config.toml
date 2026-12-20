@@ -51,7 +51,7 @@
 #other = "FFFFFF"
 
 [cycle]
-# The default time per color for a cycle from kbdrgb or the color dialog.
+# The default time per color for a cycle.
 #delay = 1.0
 
 [rainbow]

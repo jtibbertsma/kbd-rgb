@@ -8,8 +8,8 @@ use super::history::History;
 use crate::action::{Action, Change};
 use crate::color::Color;
 use crate::daemon::config::{CapsLock, Effects};
-use crate::setting::{Effect, Pattern, Period, Setting};
-use crate::zone::{PerZone, Zone};
+use crate::setting::{Effect, Pattern, Period, Setting, SpeedChange};
+use crate::zone::{PerZone, Target, Zone};
 
 /// The setting of each zone. Transitions and timed effects aren't part of a scene, so they are
 /// never saved.
@@ -230,6 +230,35 @@ impl State {
         }
     }
 
+    /// Changes the speed of the effects in `target`. Zones without an effect stay the same.
+    /// `new_step` works like it does in [`State::run`].
+    pub(crate) fn change_speed(
+        &mut self,
+        target: Target,
+        speed: SpeedChange,
+        new_step: bool,
+    ) -> Changed {
+        // Save the scene even if no zone has an effect, because the next change in the same hold of
+        // the mod key doesn't start an undo step.
+        if new_step {
+            self.history.remember(&self.scene);
+        }
+        let mut changed = Changed::default();
+        for zone in target.zones() {
+            let effect = match (&mut self.overlays[zone], &mut self.scene[zone]) {
+                (Some(Overlay::Timed { effect, .. }), _) => effect,
+                (_, Setting::Effect(effect)) => {
+                    changed.scene = true;
+                    effect
+                }
+                _ => continue,
+            };
+            effect.period = effect.period.changed_by(speed);
+            changed.zones.push(zone);
+        }
+        changed
+    }
+
     fn default_period(&self, pattern: &Pattern) -> Period {
         match pattern {
             Pattern::Cycle(_) => self.effects.cycle.delay,
@@ -416,6 +445,66 @@ mod tests {
     }
 
     // Effects
+
+    #[test]
+    fn a_speed_change_applies_to_every_effect_in_the_target() {
+        let mut rig = Rig::new();
+        rig.kbdrgb("zones FF0000,0000FF FF0000 rainbow,0.5 pulse,00FF00,2");
+        let changed = rig
+            .state
+            .change_speed(Target::All, SpeedChange::Slower, true);
+        assert_eq!(changed.zones, [Left, Right, Extra]);
+        assert!(changed.scene);
+        assert_eq!(
+            rig.settings(),
+            [
+                "FF0000 0000FF 1.25",
+                "FF0000",
+                "rainbow 0.625",
+                "pulse 00FF00 2.5"
+            ]
+        );
+        rig.state
+            .change_speed(Left.into(), SpeedChange::Faster, false);
+        assert_eq!(rig.setting(Left), "FF0000 0000FF 1");
+        assert_eq!(rig.setting(Right), "rainbow 0.625");
+        rig.state.undo();
+        assert_eq!(rig.setting(Left), "FF0000 0000FF 1");
+        assert_eq!(rig.setting(Right), "rainbow 0.5");
+    }
+
+    #[test]
+    fn a_speed_change_of_a_timed_effect_keeps_its_end_and_the_scene() {
+        let mut rig = Rig::new();
+        rig.kbdrgb("rainbow -z left -t 1");
+        rig.kbdrgb("pulse -z left -t 1 -d 10 00FF00");
+        let changed = rig
+            .state
+            .change_speed(Left.into(), SpeedChange::Faster, true);
+        assert_eq!(changed.zones, [Left]);
+        assert!(!changed.scene);
+        assert_eq!(rig.setting(Left), "pulse 00FF00 0.8");
+        assert_eq!(
+            rig.state.time_left(Left, rig.now),
+            Some(Duration::from_secs(10))
+        );
+        rig.state.undo();
+        assert_eq!(rig.setting(Left), "FFFFFF");
+    }
+
+    #[test]
+    fn a_speed_change_without_an_effect_still_starts_the_undo_step() {
+        let mut rig = Rig::new();
+        rig.kbdrgb("color FF0000");
+        let changed = rig
+            .state
+            .change_speed(Target::All, SpeedChange::Faster, true);
+        assert_eq!(changed, Changed::default());
+        let actions = crate::testing::actions("color 0000FF");
+        rig.state.run(&actions, false, rig.now);
+        rig.state.undo();
+        assert_eq!(rig.settings(), ["FF0000"; 4]);
+    }
 
     #[test]
     fn a_cycle_fades_between_its_colors_on_its_zone() {

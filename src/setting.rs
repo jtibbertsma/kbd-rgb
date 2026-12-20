@@ -163,6 +163,20 @@ impl Period {
     pub(crate) const fn get(self) -> Duration {
         self.0
     }
+
+    /// The period after one speed change. It stays within the allowed range.
+    pub(crate) fn changed_by(self, speed: SpeedChange) -> Self {
+        Period::clamped(match speed {
+            SpeedChange::Faster => self.0 * 4 / 5,
+            SpeedChange::Slower => self.0 * 5 / 4,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpeedChange {
+    Faster,
+    Slower,
 }
 
 impl TryFrom<f64> for Period {
@@ -244,5 +258,15 @@ mod tests {
             Period::clamped(Duration::from_secs(2)).get(),
             Duration::from_secs(2)
         );
+    }
+
+    #[test]
+    fn faster_and_slower_undo_each_other_and_stop_at_the_limits() {
+        let second = Period::clamped(Duration::from_secs(1));
+        let faster = second.changed_by(SpeedChange::Faster);
+        assert_eq!(faster.get(), Duration::from_millis(800));
+        assert_eq!(faster.changed_by(SpeedChange::Slower), second);
+        assert_eq!(Period::MIN.changed_by(SpeedChange::Faster), Period::MIN);
+        assert_eq!(Period::MAX.changed_by(SpeedChange::Slower), Period::MAX);
     }
 }

@@ -21,9 +21,9 @@ use self::store::Store;
 use crate::action::Action;
 use crate::leds::LedWriter;
 use crate::request::ZoneStatus;
-use crate::setting::Setting;
+use crate::setting::{Setting, SpeedChange};
 use crate::text;
-use crate::zone::{PerZone, Zone};
+use crate::zone::{PerZone, Target, Zone};
 
 /// A change to the lights that another thread requests.
 #[derive(Debug, Clone, PartialEq)]
@@ -33,6 +33,12 @@ pub(crate) enum Command {
     /// together.
     Run {
         actions: Vec<Action>,
+        new_step: bool,
+    },
+    /// Changes the speed of the effects in `target`. `new_step` works like it does in `Run`.
+    ChangeSpeed {
+        target: Target,
+        speed: SpeedChange,
         new_step: bool,
     },
     Undo,
@@ -109,6 +115,18 @@ impl<W: LedWriter> Lights<W> {
                     log::info!("{action}");
                 }
                 self.state.run(&actions, new_step, now)
+            }
+            Command::ChangeSpeed {
+                target,
+                speed,
+                new_step,
+            } => {
+                let changed = self.state.change_speed(target, speed, new_step);
+                for &zone in &changed.zones {
+                    let setting = text::describe(&self.state.setting(zone));
+                    log::info!("speed: {zone}={setting}");
+                }
+                changed
             }
             Command::Undo => {
                 let changed = self.state.undo();

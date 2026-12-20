@@ -303,7 +303,7 @@ impl<K: Keyboard, V: VirtualKeyboard> Forwarder<K, V> {
                 on_stable();
             }
             if keys && self.grab == Grab::Held {
-                self.forward_keys(Instant::now())?;
+                self.forward_keys()?;
             } else if keys {
                 // The desktop received these events directly, so they aren't forwarded.
                 self.keyboard.read().context("can't read the keyboard")?;
@@ -319,7 +319,7 @@ impl<K: Keyboard, V: VirtualKeyboard> Forwarder<K, V> {
         }
     }
 
-    fn forward_keys(&mut self, now: Instant) -> anyhow::Result<()> {
+    fn forward_keys(&mut self) -> anyhow::Result<()> {
         let events = self.keyboard.read().context("can't read the keyboard")?;
         let mut forwarded = Vec::with_capacity(events.len());
         for event in events {
@@ -329,7 +329,7 @@ impl<K: Keyboard, V: VirtualKeyboard> Forwarder<K, V> {
                 EventSummary::Misc(..) => {}
                 EventSummary::Key(_, key, value) => {
                     let press = Press::from_value(value);
-                    for instruction in self.interpreter.interpret(key, press, now) {
+                    for instruction in self.interpreter.interpret(key, press) {
                         match instruction {
                             Instruction::Forward => forwarded.push(event),
                             Instruction::Tap(key) => forwarded.extend(tap(key)),
