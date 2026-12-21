@@ -8,7 +8,8 @@ use super::fade::{SyncFade, Transition, effect_color, steps};
 use super::history::History;
 use crate::action::{Action, Change};
 use crate::color::Color;
-use crate::daemon::config::{Effects, Indicator, Lock, Locks};
+use crate::daemon::config::Effects;
+use crate::daemon::locks::{Indicator, Lock, Locks};
 use crate::setting::{Effect, Period, Setting, SpeedChange};
 use crate::zone::{PerZone, Target, Zone};
 

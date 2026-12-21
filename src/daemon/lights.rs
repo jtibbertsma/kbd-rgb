@@ -21,7 +21,7 @@ use self::output::{Output, bar_last};
 use self::state::{Changed, State};
 use self::store::{Saved, Store};
 use crate::action::Action;
-use crate::daemon::config::Lock;
+use crate::daemon::locks::Lock;
 use crate::leds::LedWriter;
 use crate::request::ZoneStatus;
 use crate::setting::{Setting, SpeedChange};
