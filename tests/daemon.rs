@@ -63,7 +63,7 @@ fn text(bytes: &[u8]) -> &str {
 
 #[test]
 fn check_accepts_settings_that_work_and_starts_nothing() {
-    let settings = Settings::new("[caps]\ndelay = 0.5");
+    let settings = Settings::new("[locks]\ncaps = \"pulse FF0000 0.5\"");
     let output = settings.daemon(&["--check"]);
     assert!(output.status.success(), "{}", text(&output.stderr));
     assert!(text(&output.stdout).starts_with("The settings in "));
@@ -89,14 +89,17 @@ fn check_accepts_a_settings_file_that_does_not_exist() {
 
 #[test]
 fn check_says_what_is_wrong_with_the_settings_and_on_which_line() {
-    let settings = Settings::new("[caps]\ndelay = 0");
+    let settings = Settings::new("[cycle]\ndelay = 0");
     let output = settings.daemon(&["--check"]);
     assert_eq!(output.status.code(), Some(2));
     let error = text(&output.stderr);
     assert!(error.starts_with("error: "), "{error}");
     assert!(error.contains("config.toml"), "{error}");
     assert!(error.contains("line 3"), "{error}");
-    assert!(error.contains("0 must be more than 0."), "{error}");
+    assert!(
+        error.contains("The time must be from 0.1 to 60 seconds."),
+        "{error}"
+    );
     assert_eq!(settings.problem(), None, "a check doesn't record a problem");
 }
 

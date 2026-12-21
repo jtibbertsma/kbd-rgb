@@ -2,17 +2,20 @@
 
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::time::Duration;
 use std::{fmt, fs, io};
 
-use evdev::KeyCode;
+use evdev::{KeyCode, LedCode};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 
+use crate::action::{Change, Kind};
 use crate::color::Color;
-use crate::ease::Ease;
 use crate::seconds::format_decimal;
-use crate::setting::Period;
+use crate::setting::{Effect, Pattern, Period, Setting};
+use crate::text::{self, TextError};
+use crate::zone::{PerZone, Target, Zone};
 use crate::{leds, request};
 
 pub(crate) const DEFAULT_PATH: &str = "/etc/kbd-rgb/config.toml";
@@ -29,7 +32,11 @@ pub(crate) struct Config {
     pub(crate) frame: Duration,
     pub(crate) visible_step: NonZeroU32,
     pub(crate) palette: Palette,
-    pub(crate) caps: CapsLock,
+    pub(crate) locks: Locks,
+    /// Always `None`. Earlier versions had a `[caps]` table. If a settings file still has one, this
+    /// field fails to deserialize with an error that says where its settings went.
+    #[serde(rename = "caps")]
+    pub(crate) _caps: Option<MovedToLocks>,
     pub(crate) cycle: CycleSettings,
     pub(crate) rainbow: RainbowSettings,
     pub(crate) pulse: PulseSettings,
@@ -46,15 +53,109 @@ pub(crate) struct Palette {
     pub(crate) names: [String; 10],
 }
 
+/// The indicators of the lock keys. The order of [`Lock::ALL`] is their priority.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
-pub(crate) struct CapsLock {
-    #[serde(deserialize_with = "at_least_one_color")]
-    pub(crate) colors: Vec<Color>,
-    #[serde(deserialize_with = "positive_seconds")]
-    pub(crate) delay: Duration,
-    pub(crate) ease: Ease,
-    pub(crate) other: Color,
+pub(crate) struct Locks {
+    pub(crate) caps: Indicator,
+    pub(crate) num: Indicator,
+    pub(crate) scroll: Indicator,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lock {
+    Caps,
+    Num,
+    Scroll,
+}
+
+impl Lock {
+    /// Every lock, from the highest priority to the lowest. In a zone that several indicators set,
+    /// the indicator of the first lock that is on is shown.
+    pub(crate) const ALL: [Lock; 3] = [Lock::Caps, Lock::Num, Lock::Scroll];
+
+    /// The LED that the desktop sets on the virtual keyboard when the lock turns on or off.
+    pub(crate) const fn led(self) -> LedCode {
+        match self {
+            Lock::Caps => LedCode::LED_CAPSL,
+            Lock::Num => LedCode::LED_NUML,
+            Lock::Scroll => LedCode::LED_SCROLLL,
+        }
+    }
+
+    /// The lock's position in [`Lock::ALL`].
+    pub(crate) const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+impl Locks {
+    pub(crate) fn indicator(&self, lock: Lock) -> &Indicator {
+        match lock {
+            Lock::Caps => &self.caps,
+            Lock::Num => &self.num,
+            Lock::Scroll => &self.scroll,
+        }
+    }
+}
+
+impl fmt::Display for Lock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Lock::Caps => "caps lock",
+            Lock::Num => "num lock",
+            Lock::Scroll => "scroll lock",
+        })
+    }
+}
+
+/// The color or effect of each zone while a lock is on. In the settings file, it's one string that
+/// has a part for each zone, separated by semicolons. Each part is in the color dialog's syntax. A
+/// zone whose part is empty or left out keeps its own color or effect, so an empty string turns the
+/// indicator off.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(try_from = "String")]
+pub(crate) struct Indicator(PerZone<Option<IndicatorSetting>>);
+
+/// A zone's color or effect while a lock is on. If `period` is `None`, the effect uses the default
+/// time from the settings file.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum IndicatorSetting {
+    Color(Color),
+    Effect {
+        pattern: Pattern,
+        period: Option<Period>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum IndicatorError {
+    #[error(
+        "A lock indicator has at most 4 parts, separated by semicolons, for left, center, right \
+         and the numpad."
+    )]
+    TooManyZones,
+    #[error("{zone} zone: {problem}")]
+    Zone { zone: Zone, problem: TextError },
+    /// A fade needs a previous color, and an indicator replaces the zone's color instead of fading
+    /// from it.
+    #[error(
+        "{0} zone: A lock indicator's color is set at once, so it can't have a time or a curve."
+    )]
+    ColorFades(Zone),
+}
+
+/// A `caps` key at the top level of the settings file, which is always rejected.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MovedToLocks;
+
+impl<'de> Deserialize<'de> for MovedToLocks {
+    fn deserialize<D: Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
+        Err(D::Error::custom(
+            "The caps lock indicator is set in the [locks] table now, with one string such as \
+             caps = \"FF0000 FFFFFF 0.5; FFFFFF\".",
+        ))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -88,6 +189,8 @@ pub(crate) struct System {
     pub(crate) virtual_name: String,
     pub(crate) led: PathBuf,
     pub(crate) caps_glob: String,
+    pub(crate) num_glob: String,
+    pub(crate) scroll_glob: String,
     pub(crate) state_file: PathBuf,
     pub(crate) socket: PathBuf,
     pub(crate) max_request: NonZeroUsize,
@@ -166,6 +269,79 @@ impl Config {
     }
 }
 
+impl Effects {
+    pub(crate) fn default_period(&self, pattern: &Pattern) -> Period {
+        match pattern {
+            Pattern::Cycle(_) => self.cycle.delay,
+            Pattern::Rainbow { .. } => self.rainbow.delay,
+            Pattern::Pulse { .. } => self.pulse.delay,
+        }
+    }
+}
+
+impl Indicator {
+    /// The setting of each zone while the lock is on, or `None` if the indicator doesn't change the
+    /// zone. Effects without their own time get the default time from `effects`.
+    pub(crate) fn settings(&self, effects: &Effects) -> PerZone<Option<Setting>> {
+        PerZone::from_fn(|zone| {
+            Some(match self.0[zone].as_ref()? {
+                IndicatorSetting::Color(color) => Setting::Color(*color),
+                IndicatorSetting::Effect { pattern, period } => Setting::Effect(Effect {
+                    pattern: pattern.clone(),
+                    period: period.unwrap_or_else(|| effects.default_period(pattern)),
+                }),
+            })
+        })
+    }
+}
+
+impl FromStr for Indicator {
+    type Err = IndicatorError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let parts: Vec<&str> = text.split(';').collect();
+        if parts.len() > Zone::ALL.len() {
+            return Err(IndicatorError::TooManyZones);
+        }
+        let mut settings = PerZone::filled(&None);
+        for (zone, part) in Zone::ALL.into_iter().zip(parts) {
+            if !part.trim().is_empty() {
+                settings[zone] = Some(indicator_setting(zone, part)?);
+            }
+        }
+        Ok(Indicator(settings))
+    }
+}
+
+impl TryFrom<String> for Indicator {
+    type Error = IndicatorError;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        text.parse()
+    }
+}
+
+fn indicator_setting(zone: Zone, text: &str) -> Result<IndicatorSetting, IndicatorError> {
+    let zone_error = |problem| IndicatorError::Zone { zone, problem };
+    let draft = text::parse(text).map_err(zone_error)?;
+    let fades = draft.time.is_some_and(|time| !time.is_zero())
+        || draft.ease.is_some()
+        || draft.steps.iter().any(|(_, curve)| curve.is_some());
+    if draft.kind == Kind::Color && fades {
+        return Err(IndicatorError::ColorFades(zone));
+    }
+    let action = draft
+        .build(Target::Zone(zone))
+        .map_err(|error| zone_error(error.into()))?;
+    Ok(match action.change {
+        Change::Color { color, .. } => IndicatorSetting::Color(color),
+        // The color dialog's syntax has no duration, so `time_limit` is always `None`.
+        Change::Effect {
+            pattern, period, ..
+        } => IndicatorSetting::Effect { pattern, period },
+    })
+}
+
 fn colors<const N: usize>(colors: [&str; N]) -> [Color; N] {
     colors.map(|color| color.parse().expect("the default colors are valid"))
 }
@@ -183,7 +359,8 @@ impl Default for Config {
             frame: Duration::from_millis(100),
             visible_step: NonZeroU32::new(32).expect("32 isn't 0"),
             palette: Palette::default(),
-            caps: CapsLock::default(),
+            locks: Locks::default(),
+            _caps: None,
             cycle: CycleSettings::default(),
             rainbow: RainbowSettings::default(),
             pulse: PulseSettings::default(),
@@ -208,16 +385,16 @@ impl Default for Palette {
     }
 }
 
-impl Default for CapsLock {
+impl Default for Locks {
     fn default() -> Self {
-        let colors = colors([
-            "FF0000", "FF0000", "FF0000", "FF0000", "FF0000", "FFFFFF", "FFFFFF",
-        ]);
-        CapsLock {
-            colors: colors.to_vec(),
-            delay: Duration::from_millis(200),
-            ease: Ease::new(0.0, 0.0, 0.2, 1.0).expect("the default curve is valid"),
-            other: Color::WHITE,
+        let indicator = |text: &str| text.parse().expect("the default indicators are valid");
+        Locks {
+            caps: indicator(
+                "FF0000 FF0000 FF0000 FF0000 FF0000 FFFFFF FFFFFF 0.2 0,0,0.2,1; FFFFFF; FFFFFF; \
+                 FFFFFF",
+            ),
+            num: indicator(""),
+            scroll: indicator(""),
         }
     }
 }
@@ -249,12 +426,25 @@ impl Default for PulseSettings {
     }
 }
 
+impl System {
+    /// The pattern of the LED files of `lock`.
+    pub(crate) fn led_glob(&self, lock: Lock) -> &str {
+        match lock {
+            Lock::Caps => &self.caps_glob,
+            Lock::Num => &self.num_glob,
+            Lock::Scroll => &self.scroll_glob,
+        }
+    }
+}
+
 impl Default for System {
     fn default() -> Self {
         System {
             virtual_name: "kbd-rgb virtual keyboard".to_owned(),
             led: leds::DEFAULT_DIRECTORY.into(),
             caps_glob: "/sys/class/leds/input*::capslock/brightness".to_owned(),
+            num_glob: "/sys/class/leds/input*::numlock/brightness".to_owned(),
+            scroll_glob: "/sys/class/leds/input*::scrolllock/brightness".to_owned(),
             state_file: "/var/lib/kbd-rgb/state.json".into(),
             socket: request::DEFAULT_SOCKET.into(),
             max_request: NonZeroUsize::new(65536).expect("65536 isn't 0"),
@@ -346,14 +536,6 @@ fn ten_names<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[String; 10],
     Ok(names)
 }
 
-fn at_least_one_color<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Color>, D::Error> {
-    let colors = Vec::deserialize(deserializer)?;
-    if colors.is_empty() {
-        return Err(D::Error::custom("Caps lock requires at least 1 color."));
-    }
-    Ok(colors)
-}
-
 fn at_least_two_colors<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Color>, D::Error> {
     let colors = Vec::deserialize(deserializer)?;
     if colors.len() < 2 {
@@ -409,36 +591,76 @@ mod tests {
             .iter()
             .filter(|line| line.contains(" = "))
             .count();
-        assert_eq!(settings, 27, "every setting is in the file");
+        assert_eq!(settings, 28, "every setting is in the file");
         assert_eq!(read(&uncommented.join("\n")), Ok(Config::default()));
     }
 
     #[test]
     fn a_setting_changes_only_that_setting() {
-        let config = read("device = \"keyd virtual keyboard\"\n[caps]\ndelay = 0.25").unwrap();
+        let config = read("device = \"keyd virtual keyboard\"\n[cycle]\ndelay = 0.25").unwrap();
         let expected = Config {
             device: "keyd virtual keyboard".to_owned(),
-            caps: CapsLock {
-                delay: Duration::from_millis(250),
-                ..CapsLock::default()
-            },
+            cycle: CycleSettings { delay: period(250) },
             ..Config::default()
         };
         assert_eq!(config, expected);
     }
 
     #[test]
-    fn colors_curves_and_key_names_are_read_as_the_dialog_and_kbdrgb_read_them() {
-        let config = read(
-            "mod-key = \"rightalt\"\n\
-             [caps]\n\
-             colors = [\"ff0000\", \"#00FF00\"]\n\
-             ease = \"0.4,0,0.2,1\"",
-        )
-        .unwrap();
+    fn key_names_are_read_as_kbdrgb_reads_them() {
+        let config = read("mod-key = \"rightalt\"").unwrap();
         assert_eq!(config.mod_key, ModKey(KeyCode::KEY_RIGHTALT));
-        assert_eq!(config.caps.colors, colors(["FF0000", "00FF00"]));
-        assert_eq!(config.caps.ease, Ease::new(0.4, 0.0, 0.2, 1.0).unwrap());
+    }
+
+    /// The setting of each zone in `indicator`, in the color dialog's syntax. A zone that the
+    /// indicator doesn't change gets an empty string.
+    fn indicator_text(config: &Config, indicator: &Indicator) -> Vec<String> {
+        let settings = indicator.settings(&config.effects());
+        settings
+            .iter()
+            .map(|(_, setting)| setting.as_ref().map(text::describe).unwrap_or_default())
+            .collect()
+    }
+
+    #[rstest]
+    #[case("ff0000", ["FF0000", "", "", ""])]
+    #[case("", ["", "", "", ""])]
+    #[case(" ; 00FF00;", ["", "00FF00", "", ""])]
+    #[case(
+        "#ff0000, 00ff00 2 0.4,0,0.2,1 ; rainbow;pulse 0000FF ; 123456",
+        ["FF0000 00FF00 2 0.4,0,0.2,1", "rainbow 0.6", "pulse 0000FF 0.5", "123456"]
+    )]
+    #[case("FF0000 0", ["FF0000", "", "", ""])]
+    fn an_indicator_is_one_string_with_a_color_dialog_setting_for_each_zone(
+        #[case] num: &str,
+        #[case] expected: [&str; 4],
+    ) {
+        let config = read(&format!("[locks]\nnum = \"{num}\"")).unwrap();
+        assert_eq!(indicator_text(&config, &config.locks.num), expected);
+    }
+
+    #[test]
+    fn an_indicator_effect_without_a_time_uses_the_default_time_of_its_effect() {
+        let config = read("[locks]\ncaps = \"FF0000 0000FF\"\n[cycle]\ndelay = 3").unwrap();
+        assert_eq!(
+            indicator_text(&config, &config.locks.caps)[0],
+            "FF0000 0000FF 3"
+        );
+    }
+
+    #[test]
+    fn by_default_caps_lock_fades_the_left_zone_and_num_lock_has_no_indicator() {
+        let config = Config::default();
+        assert_eq!(indicator_text(&config, &config.locks.num), ["", "", "", ""]);
+        assert_eq!(
+            indicator_text(&config, &config.locks.caps),
+            [
+                "FF0000 FF0000 FF0000 FF0000 FF0000 FFFFFF FFFFFF 0.2 0,0,0.2,1",
+                "FFFFFF",
+                "FFFFFF",
+                "FFFFFF"
+            ]
+        );
     }
 
     #[test]
@@ -465,11 +687,42 @@ mod tests {
         "[palette]\nnames = [\"a\", \"\", \"c\", \"d\", \"e\", \"f\", \"g\", \"h\", \"i\", \"j\"]",
         "A palette name can't be empty."
     )]
-    #[case("[caps]\ndelay = 0", "0 must be more than 0.")]
-    #[case("[caps]\ndelay = -1", "-1 must be more than 0.")]
-    #[case("[caps]\ncolors = []", "Caps lock requires at least 1 color.")]
-    #[case("[caps]\ncolors = [\"FF0000\", \"zzz\"]", "\"zzz\" isn't a color")]
-    #[case("[caps]\nease = \"bouncy\"", "\"bouncy\" isn't an easing curve")]
+    #[case("frame = 0", "0 must be more than 0.")]
+    #[case("frame = -1", "-1 must be more than 0.")]
+    #[case(
+        "[locks]\ncaps = \"FF0000; zzz\"",
+        "center zone: \"zzz\" isn't a color"
+    )]
+    #[case(
+        "[locks]\ncaps = \"FF0000 0000FF bouncy\"",
+        "left zone: \"bouncy\" isn't a color"
+    )]
+    #[case(
+        "[locks]\ncaps = \"FF0000 0000FF 0\"",
+        "left zone: The time must be from 0.1 to 60"
+    )]
+    #[case(
+        "[locks]\ncaps = \"a;b;c;d;e\"",
+        "A lock indicator has at most 4 parts"
+    )]
+    #[case("[locks]\ncaps = \";;;;\"", "A lock indicator has at most 4 parts")]
+    #[case(
+        "[locks]\ncaps = \"FF0000; 00FF00 2\"",
+        "center zone: A lock indicator's color is set at once"
+    )]
+    #[case(
+        "[locks]\ncaps = \"00FF00 ease-in\"",
+        "left zone: A lock indicator's color is set at once"
+    )]
+    #[case(
+        "[locks]\ncaps = \"00FF00:ease-in\"",
+        "left zone: A lock indicator's color is set at once"
+    )]
+    #[case("[locks]\ncaps = 5", "invalid type: integer")]
+    #[case("[locks]\nkana = \"\"", "unknown field `kana`")]
+    #[case("[caps]", "in the [locks] table now")]
+    #[case("[caps]\ndelay = 0.2", "in the [locks] table now")]
+    #[case("caps = \"FF0000\"", "in the [locks] table now")]
     #[case("[cycle]\ndelay = 0.05", "The time must be from 0.1 to 60 seconds.")]
     #[case(
         "[rainbow]\ncolors = [\"FF0000\"]",
@@ -486,7 +739,7 @@ mod tests {
     )]
     #[case("bogus = 1", "unknown field `bogus`")]
     #[case("process-name = \"kbd\"", "unknown field `process-name`")]
-    #[case("[caps]\ndelays = 1", "unknown field `delays`")]
+    #[case("[cycle]\ndelays = 1", "unknown field `delays`")]
     #[case("frame = ", "TOML parse error")]
     fn a_bad_setting_is_rejected_with_the_reason(#[case] text: &str, #[case] reason: &str) {
         let error = read(text).unwrap_err();
@@ -495,7 +748,7 @@ mod tests {
 
     #[test]
     fn the_error_names_the_file_and_the_line() {
-        let error = read("device = \"x\"\n\n[caps]\ndelay = 0").unwrap_err();
+        let error = read("device = \"x\"\n\n[cycle]\ndelay = 0").unwrap_err();
         assert!(error.contains("config.toml"), "{error}");
         assert!(error.contains("line 4"), "{error}");
     }

@@ -4,12 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
-use super::fade::{SyncFade, Transition, caps_color, effect_color, steps};
+use super::fade::{SyncFade, Transition, effect_color, steps};
 use super::history::History;
 use crate::action::{Action, Change};
 use crate::color::Color;
-use crate::daemon::config::{CapsLock, Effects};
-use crate::setting::{Effect, Pattern, Period, Setting, SpeedChange};
+use crate::daemon::config::{Effects, Indicator, Lock, Locks};
+use crate::setting::{Effect, Period, Setting, SpeedChange};
 use crate::zone::{PerZone, Target, Zone};
 
 /// The setting of each zone. Transitions and timed effects aren't part of a scene, so they are
@@ -54,11 +54,37 @@ struct Before {
     color: Color,
 }
 
-/// The state that determines the keyboard's colors: the scene, the overlays, caps lock, and the
+/// A lock indicator's setting for each zone, and when its lock was turned on.
+#[derive(Debug)]
+struct LockState {
+    /// The setting of each zone while the lock is on, or `None` if the indicator doesn't change
+    /// the zone.
+    settings: PerZone<Option<Setting>>,
+    /// When the lock was turned on, or `None` if it's off.
+    since: Option<Instant>,
+}
+
+impl LockState {
+    fn new(indicator: &Indicator, effects: &Effects) -> Self {
+        LockState {
+            settings: indicator.settings(effects),
+            since: None,
+        }
+    }
+
+    /// The indicator's setting of `zone` and the time when the lock turned on, or `None` if the
+    /// lock is off or the indicator doesn't change the zone.
+    fn setting(&self, zone: Zone) -> Option<(&Setting, Instant)> {
+        Some((self.settings[zone].as_ref()?, self.since?))
+    }
+}
+
+/// The state that determines the keyboard's colors: the scene, the overlays, the locks, and the
 /// undo history. The caller passes the current effect time to every method that depends on it.
 #[derive(Debug)]
 pub(crate) struct State {
-    caps_settings: CapsLock,
+    /// One for each lock, in the order of [`Lock::ALL`].
+    locks: [LockState; Lock::ALL.len()],
     effects: Effects,
     default_color: Color,
     /// The boot time. The positions of the effects are counted from it.
@@ -67,8 +93,6 @@ pub(crate) struct State {
     scene: Scene,
     overlays: PerZone<Option<Overlay>>,
     sync_fades: PerZone<Option<SyncFade>>,
-    /// When caps lock was turned on, or `None` if it's off.
-    caps_since: Option<Instant>,
     history: History,
 }
 
@@ -79,11 +103,11 @@ impl State {
         epoch: Instant,
         default_color: Color,
         undo_depth: NonZeroUsize,
-        caps_settings: CapsLock,
+        locks: &Locks,
         effects: Effects,
     ) -> Self {
         State {
-            caps_settings,
+            locks: Lock::ALL.map(|lock| LockState::new(locks.indicator(lock), &effects)),
             effects,
             default_color,
             epoch,
@@ -91,7 +115,6 @@ impl State {
             scene,
             overlays: PerZone::from_fn(|_| None),
             sync_fades: PerZone::from_fn(|_| None),
-            caps_since: None,
             history: History::new(undo_depth),
         }
     }
@@ -114,16 +137,26 @@ impl State {
     }
 
     pub(crate) fn color_at(&self, zone: Zone, now: Instant) -> Color {
-        match (self.caps_since, zone) {
-            (Some(since), Zone::Left) => {
-                caps_color(&self.caps_settings, now.saturating_duration_since(since))
+        let Some((setting, since)) = self.lock_setting(zone) else {
+            return self.color_below_locks(zone, now);
+        };
+        match setting {
+            Setting::Color(color) => *color,
+            // An indicator's effects start from their first color when its lock turns on.
+            Setting::Effect(effect) => {
+                let position = steps(now.saturating_duration_since(since), effect.period.get());
+                effect_color(effect, zone, position, &self.effects)
             }
-            (Some(_), _) => self.caps_settings.other,
-            (None, _) => self.color_below_caps(zone, now),
         }
     }
 
-    fn color_below_caps(&self, zone: Zone, now: Instant) -> Color {
+    /// The indicator setting that replaces the setting of `zone`, and the time when its lock
+    /// turned on, or `None` if no indicator replaces it.
+    fn lock_setting(&self, zone: Zone) -> Option<(&Setting, Instant)> {
+        self.locks.iter().find_map(|lock| lock.setting(zone))
+    }
+
+    fn color_below_locks(&self, zone: Zone, now: Instant) -> Color {
         match &self.overlays[zone] {
             Some(Overlay::Transition(transition)) => transition.color_at(now),
             Some(Overlay::Timed { effect, .. }) => self.effect_color(effect, zone, now),
@@ -154,30 +187,29 @@ impl State {
         steps(at.saturating_duration_since(self.epoch), period.get())
     }
 
-    /// The zones that are fading because of a transition, an effect, or caps lock.
+    /// The zones that are fading because of a transition, an effect, or a lock indicator.
     pub(crate) fn fading(&self) -> Vec<Zone> {
-        if self.caps_since.is_some() {
-            return vec![Zone::Left];
-        }
-        let fades = |&zone: &Zone| {
-            self.overlays[zone].is_some() || matches!(self.scene[zone], Setting::Effect(_))
+        let fades = |&zone: &Zone| match self.lock_setting(zone) {
+            Some((setting, _)) => matches!(setting, Setting::Effect(_)),
+            None => self.overlays[zone].is_some() || matches!(self.scene[zone], Setting::Effect(_)),
         };
         Zone::ALL.into_iter().filter(fades).collect()
     }
 
     /// The zone that the light bar should match during a fade. This is the most central zone that
-    /// is fading, but effects have priority over transitions, because transitions end soon.
+    /// is fading, but effects have priority over transitions, because transitions end soon. While
+    /// a lock is on, its indicator's setting of a zone replaces the zone's own setting.
     pub(crate) fn bar_zone(&self) -> Option<Zone> {
-        if self.caps_since.is_some() {
-            return Some(Zone::Left);
-        }
-        let has_effect = |zone: &Zone| match &self.overlays[*zone] {
-            Some(Overlay::Timed { .. }) => true,
-            Some(Overlay::Transition(_)) => false,
-            None => matches!(self.scene[*zone], Setting::Effect(_)),
+        let has_effect = |zone: &Zone| match (self.lock_setting(*zone), &self.overlays[*zone]) {
+            (Some((setting, _)), _) => matches!(setting, Setting::Effect(_)),
+            (None, Some(Overlay::Timed { .. })) => true,
+            (None, Some(Overlay::Transition(_))) => false,
+            (None, None) => matches!(self.scene[*zone], Setting::Effect(_)),
         };
-        let in_transition =
-            |zone: &Zone| matches!(self.overlays[*zone], Some(Overlay::Transition(_)));
+        let in_transition = |zone: &Zone| {
+            self.lock_setting(*zone).is_none()
+                && matches!(self.overlays[*zone], Some(Overlay::Transition(_)))
+        };
         let mut zones = Zone::MIDDLE_FIRST.into_iter();
         zones
             .clone()
@@ -238,7 +270,7 @@ impl State {
             Before {
                 setting,
                 position,
-                color: self.color_below_caps(zone, now),
+                color: self.color_below_locks(zone, now),
             }
         })
     }
@@ -285,7 +317,7 @@ impl State {
         }
         for (zone, ..) in moved {
             let from = before[zone].color;
-            if self.color_below_caps(zone, now) != from {
+            if self.color_below_locks(zone, now) != from {
                 self.sync_fades[zone] = Some(SyncFade { from, start: now });
             }
         }
@@ -295,7 +327,7 @@ impl State {
     fn apply(&mut self, zone: Zone, change: &Change, now: Instant) -> bool {
         match change {
             Change::Color { color, fade, curve } => {
-                let from = self.color_below_caps(zone, now);
+                let from = self.color_below_locks(zone, now);
                 self.scene[zone] = Setting::Color(*color);
                 self.overlays[zone] = (!fade.get().is_zero()).then(|| {
                     Overlay::Transition(Transition {
@@ -313,7 +345,7 @@ impl State {
                 period,
                 time_limit,
             } => {
-                let period = period.unwrap_or_else(|| self.default_period(pattern));
+                let period = period.unwrap_or_else(|| self.effects.default_period(pattern));
                 let effect = Effect {
                     pattern: pattern.clone(),
                     period,
@@ -363,14 +395,6 @@ impl State {
         changed
     }
 
-    fn default_period(&self, pattern: &Pattern) -> Period {
-        match pattern {
-            Pattern::Cycle(_) => self.effects.cycle.delay,
-            Pattern::Rainbow { .. } => self.effects.rainbow.delay,
-            Pattern::Pulse { .. } => self.effects.pulse.delay,
-        }
-    }
-
     /// Ends the transitions and timed effects that have expired at `now`. A zone whose timed effect
     /// expired is set to the effect's final color.
     pub(crate) fn expire(&mut self, now: Instant) -> Changed {
@@ -395,13 +419,17 @@ impl State {
         }
     }
 
-    pub(crate) fn set_caps_lock(&mut self, on: bool, now: Instant) -> Changed {
-        if on == self.caps_since.is_some() {
+    pub(crate) fn set_lock(&mut self, lock: Lock, on: bool, now: Instant) -> Changed {
+        let lock = &mut self.locks[lock.index()];
+        if on == lock.since.is_some() {
             return Changed::default();
         }
-        self.caps_since = on.then_some(now);
+        lock.since = on.then_some(now);
         Changed {
-            zones: Zone::ALL.to_vec(),
+            zones: Zone::ALL
+                .into_iter()
+                .filter(|&zone| lock.settings[zone].is_some())
+                .collect(),
             scene: false,
         }
     }
@@ -952,10 +980,22 @@ mod tests {
     // Caps lock
 
     fn caps_rig() -> Rig {
-        let mut config = Config::default();
-        config.caps.colors = vec![color("FF0000"), color("FFFFFF")];
-        config.caps.delay = Duration::from_millis(700);
-        config.caps.ease = crate::ease::Ease::LINEAR;
+        caps_rig_with("FF0000 FFFFFF 0.7; FFFFFF; FFFFFF; FFFFFF")
+    }
+
+    fn caps_rig_with(caps: &str) -> Rig {
+        locks_rig(caps, "")
+    }
+
+    fn locks_rig(caps: &str, num: &str) -> Rig {
+        let config = Config {
+            locks: Locks {
+                caps: caps.parse().unwrap(),
+                num: num.parse().unwrap(),
+                scroll: "".parse().unwrap(),
+            },
+            ..Config::default()
+        };
         Rig::with(&config)
     }
 
@@ -1030,9 +1070,9 @@ mod tests {
     fn the_bar_follows_the_left_zone_while_caps_lock_is_on() {
         let mut rig = Rig::new();
         rig.kbdrgb("rainbow");
-        rig.state.set_caps_lock(true, rig.now);
+        rig.state.set_lock(Lock::Caps, true, rig.now);
         assert_eq!(rig.state.bar_zone(), Some(Left));
-        rig.state.set_caps_lock(false, rig.now);
+        rig.state.set_lock(Lock::Caps, false, rig.now);
         assert_eq!(rig.state.bar_zone(), Some(Center));
     }
 
@@ -1042,7 +1082,7 @@ mod tests {
     fn caps_lock_fades_the_left_zone_and_turns_the_others_white() {
         let mut rig = caps_rig();
         rig.kbdrgb("color 8800FF");
-        let changed = rig.state.set_caps_lock(true, rig.now);
+        let changed = rig.state.set_lock(Lock::Caps, true, rig.now);
         assert_eq!(
             changed,
             Changed {
@@ -1061,16 +1101,139 @@ mod tests {
     }
 
     #[test]
+    fn caps_lock_can_give_every_zone_its_own_color_or_effect() {
+        let mut rig = caps_rig_with("00FF00; rainbow; pulse 0000FF 1; FF0000 FFFF00");
+        rig.state.set_lock(Lock::Caps, true, rig.now);
+        assert_eq!(rig.colors(), ["00FF00", "FFAA00", "0000FF", "FF0000"]);
+        assert_eq!(rig.state.fading(), [Center, Right, Extra]);
+        assert_eq!(rig.state.bar_zone(), Some(Center));
+        rig.wait(0.5);
+        assert_eq!(rig.color(Right), mix("0000FF", "000014", 0.5));
+        assert_eq!(rig.color(Extra), mix("FF0000", "FFFF00", 0.5));
+    }
+
+    #[test]
+    fn a_caps_lock_rainbow_puts_each_zone_ahead_of_the_zone_to_its_left() {
+        let mut rig = caps_rig_with("rainbow; rainbow; rainbow; rainbow");
+        rig.kbdrgb("rainbow");
+        rig.wait(0.25);
+        let below = rig.colors();
+        rig.state.set_lock(Lock::Caps, true, rig.now);
+        rig.wait(0.25);
+        assert_eq!(rig.colors(), below);
+    }
+
+    #[test]
+    fn with_only_plain_caps_lock_colors_nothing_fades_and_the_bar_has_no_zone() {
+        let mut rig = caps_rig_with("0000FF; 00FF00; 0000FF; 00FF00");
+        rig.kbdrgb("rainbow");
+        rig.state.set_lock(Lock::Caps, true, rig.now);
+        assert_eq!(rig.colors(), ["0000FF", "00FF00", "0000FF", "00FF00"]);
+        assert_eq!(rig.state.fading(), []);
+        assert_eq!(rig.state.bar_zone(), None);
+    }
+
+    #[test]
+    fn a_zone_without_a_caps_lock_setting_keeps_its_own_color_or_effect() {
+        let mut rig = caps_rig_with("0000FF;; 00FF00");
+        rig.kbdrgb("zones 8800FF FF0000,FFFF00 FF00AA,00FFAA");
+        rig.kbdrgb("color -z extra -t 2 123456");
+        let changed = rig.state.set_lock(Lock::Caps, true, rig.now);
+        assert_eq!(changed.zones, [Left, Right]);
+        rig.wait(0.5);
+        assert_eq!(rig.color(Left), "0000FF");
+        assert_eq!(rig.color(Center), mix("FF0000", "FFFF00", 0.5));
+        assert_eq!(rig.color(Right), "00FF00");
+        assert_eq!(rig.state.fading(), [Center, Extra]);
+        assert_eq!(rig.state.bar_zone(), Some(Center));
+    }
+
+    #[test]
+    fn an_empty_caps_lock_setting_turns_the_indicator_off() {
+        let mut rig = caps_rig_with("");
+        rig.kbdrgb("zones 8800FF FF0000,FFFF00");
+        let before = rig.colors();
+        let changed = rig.state.set_lock(Lock::Caps, true, rig.now);
+        assert_eq!(changed, Changed::default());
+        assert_eq!(rig.colors(), before);
+        assert_eq!(rig.state.fading(), [Center]);
+        assert_eq!(rig.state.bar_zone(), Some(Center));
+    }
+
+    #[test]
+    fn a_caps_lock_effect_without_a_time_uses_the_default_time() {
+        let mut rig = caps_rig_with("pulse FF0000");
+        rig.state.set_lock(Lock::Caps, true, rig.now);
+        rig.wait(0.5);
+        assert_eq!(rig.color(Left), "140000");
+    }
+
+    #[test]
+    fn the_default_caps_lock_keeps_the_left_zone_red_most_of_the_time() {
+        let mut rig = Rig::new();
+        rig.state.set_lock(Lock::Caps, true, rig.now);
+        let around = Duration::from_millis(200 * 7);
+        let samples = 1000;
+        let red = (0..samples)
+            .filter(|&i| {
+                rig.state.color_at(Left, rig.now + around * i / samples) == color("FF0000")
+            })
+            .count();
+        assert!(red > 500, "red in {red} of 1000 samples");
+        assert_eq!(rig.colors()[1..], ["FFFFFF"; 3]);
+    }
+
+    /// The left zone gets one new color per frame. At least two frames must be in the white part of
+    /// the fade for the flash to be visible, regardless of when the frames start.
+    #[test]
+    fn the_default_caps_lock_flashes_white_for_at_least_2_frames_however_the_frames_line_up() {
+        let mut rig = Rig::new();
+        rig.state.set_lock(Lock::Caps, true, rig.now);
+        let frame = Duration::from_millis(100);
+        let frames_around = 14;
+        for phase in 0..10 {
+            let first = rig.now + Duration::from_millis(phase * 10);
+            let white = (0..frames_around)
+                .map(|k| rig.state.color_at(Left, first + frame * k))
+                .filter(|shown| !shown.differs_visibly_from(Color::WHITE, 4))
+                .count();
+            assert!(white >= 2, "phase {phase}: {white} white frames");
+        }
+    }
+
+    #[test]
+    fn num_lock_has_its_own_indicator() {
+        let mut rig = locks_rig("", "; 0000FF");
+        let changed = rig.state.set_lock(Lock::Num, true, rig.now);
+        assert_eq!(changed.zones, [Center]);
+        assert_eq!(rig.colors(), ["FFFFFF", "0000FF", "FFFFFF", "FFFFFF"]);
+        rig.state.set_lock(Lock::Num, false, rig.now);
+        assert_eq!(rig.colors(), ["FFFFFF"; 4]);
+    }
+
+    #[test]
+    fn caps_lock_has_priority_in_the_zones_that_both_indicators_set() {
+        let mut rig = locks_rig("FF0000; FF0000", "; 0000FF; 0000FF FF00FF 1");
+        rig.state.set_lock(Lock::Num, true, rig.now);
+        rig.state.set_lock(Lock::Caps, true, rig.now);
+        assert_eq!(rig.colors(), ["FF0000", "FF0000", "0000FF", "FFFFFF"]);
+        assert_eq!(rig.state.fading(), [Right]);
+        assert_eq!(rig.state.bar_zone(), Some(Right));
+        rig.state.set_lock(Lock::Caps, false, rig.now);
+        assert_eq!(rig.colors(), ["FFFFFF", "0000FF", "0000FF", "FFFFFF"]);
+    }
+
+    #[test]
     fn colors_set_while_caps_lock_is_on_wait_for_it_to_turn_off() {
         let mut rig = caps_rig();
-        rig.state.set_caps_lock(true, rig.now);
+        rig.state.set_lock(Lock::Caps, true, rig.now);
         rig.kbdrgb("color -z center 00FF00");
         rig.kbdrgb("color -z left 0000FF");
         assert_eq!(rig.color(Center), "FFFFFF");
         assert_eq!(rig.setting(Center), "00FF00");
         rig.wait(0.35);
         assert_eq!(rig.color(Left), mix("FF0000", "FFFFFF", 0.5));
-        rig.state.set_caps_lock(false, rig.now);
+        rig.state.set_lock(Lock::Caps, false, rig.now);
         assert_eq!(rig.colors(), ["0000FF", "00FF00", "FFFFFF", "FFFFFF"]);
         assert_eq!(rig.state.fading(), []);
     }
@@ -1078,9 +1241,9 @@ mod tests {
     #[test]
     fn turning_caps_lock_on_again_does_not_restart_its_fade() {
         let mut rig = caps_rig();
-        rig.state.set_caps_lock(true, rig.now);
+        rig.state.set_lock(Lock::Caps, true, rig.now);
         rig.wait(0.35);
-        let changed = rig.state.set_caps_lock(true, rig.now);
+        let changed = rig.state.set_lock(Lock::Caps, true, rig.now);
         assert_eq!(changed, Changed::default());
         assert_eq!(rig.color(Left), mix("FF0000", "FFFFFF", 0.5));
     }
@@ -1090,10 +1253,10 @@ mod tests {
         let mut rig = caps_rig();
         rig.kbdrgb("cycle -z left AA00AA 00FF00");
         rig.kbdrgb("cycle -z center AA00AA 00FF00");
-        rig.state.set_caps_lock(true, rig.now);
+        rig.state.set_lock(Lock::Caps, true, rig.now);
         rig.wait(3.25);
         assert_eq!(rig.color(Center), "FFFFFF");
-        rig.state.set_caps_lock(false, rig.now);
+        rig.state.set_lock(Lock::Caps, false, rig.now);
         assert_eq!(rig.color(Left), mix("00FF00", "AA00AA", 0.25));
         assert_eq!(rig.color(Center), rig.color(Left));
     }
@@ -1102,11 +1265,11 @@ mod tests {
     fn a_timed_effect_still_ends_while_caps_lock_is_on() {
         let mut rig = caps_rig();
         rig.kbdrgb("pulse -z right -d 1 00FFAA");
-        rig.state.set_caps_lock(true, rig.now);
+        rig.state.set_lock(Lock::Caps, true, rig.now);
         let ended = rig.wait(3.0);
         assert_eq!(ended.zones, [Right]);
         assert_eq!(rig.color(Right), "FFFFFF");
-        rig.state.set_caps_lock(false, rig.now);
+        rig.state.set_lock(Lock::Caps, false, rig.now);
         assert_eq!(
             rig.state.scene()[Right],
             Setting::Color(color(&rig.color(Right)))

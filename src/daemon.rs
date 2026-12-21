@@ -43,11 +43,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use clap::Parser;
-use evdev::{EventSummary, EventType, InputEvent, KeyCode, LedCode};
+use evdev::{EventSummary, EventType, InputEvent, KeyCode};
 use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 
-use self::config::{Config, Palette, System};
+use self::config::{Config, Lock, Palette, System};
 use self::desktop::{Desktop, Session};
 use self::device::{EvdevKeyboard, Features, Keyboard, Uinput, VirtualKeyboard};
 use self::dialog::DialogHandle;
@@ -161,13 +161,13 @@ fn run(config: &Config, keyboard_path: &Path, desktop: &Arc<dyn Desktop>) -> any
         boot,
         default_color,
         config.undo_depth,
-        config.caps.clone(),
+        &config.locks,
         config.effects(),
     );
-    state.set_caps_lock(
-        device::caps_lock_on(&system.caps_glob),
-        clock.effect_time(now),
-    );
+    let effect_time = clock.effect_time(now);
+    for lock in Lock::ALL {
+        state.set_lock(lock, device::led_on(system.led_glob(lock)), effect_time);
+    }
     let output = Output::new(leds.clone(), config.frame, config.visible_step);
     let lights = lights::spawn(Lights::new(state, output, store, clock, now))
         .context("can't start the lights thread")?;
@@ -420,7 +420,7 @@ impl<K: Keyboard, V: VirtualKeyboard> Forwarder<K, V> {
         Ok(())
     }
 
-    /// Reads the events that the desktop sent to the virtual keyboard, to detect when caps lock is
+    /// Reads the events that the desktop sent to the virtual keyboard, to detect when a lock is
     /// turned on or off.
     fn read_leds(&mut self) -> anyhow::Result<()> {
         let events = self
@@ -428,8 +428,11 @@ impl<K: Keyboard, V: VirtualKeyboard> Forwarder<K, V> {
             .read()
             .context("can't read the virtual keyboard")?;
         for event in events {
-            if let EventSummary::Led(_, LedCode::LED_CAPSL, value) = event.destructure() {
-                self.lights.send(Command::CapsLock(value != 0));
+            let EventSummary::Led(_, led, value) = event.destructure() else {
+                continue;
+            };
+            if let Some(lock) = Lock::ALL.into_iter().find(|lock| lock.led() == led) {
+                self.lights.send(Command::Lock(lock, value != 0));
             }
         }
         Ok(())
@@ -478,6 +481,8 @@ mod tests {
     use std::thread::JoinHandle;
 
     use super::*;
+    use evdev::LedCode;
+
     use crate::testing::{FakeDesktop, FakeLeds, wait_for};
 
     /// A fake input device. Tests push events for the daemon to read, and check the events that the
@@ -778,7 +783,7 @@ mod tests {
             .virtual_keyboard
             .push([led(LedCode::LED_CAPSL, true)]);
         wait_for(|| fixture.leds.colors()[0] == "FF0000");
-        // A num lock change doesn't turn the indicator off.
+        // A num lock change doesn't turn the caps lock indicator off.
         fixture
             .virtual_keyboard
             .push([led(LedCode::LED_NUML, false)]);
@@ -786,6 +791,22 @@ mod tests {
             .virtual_keyboard
             .push([led(LedCode::LED_CAPSL, false)]);
         fixture.wait_for_colors(["FFFF00", "FFFFFF", "FFFFFF", "FFFFFF"]);
+    }
+
+    #[test]
+    fn the_num_lock_led_of_the_virtual_keyboard_turns_its_indicator_on_and_off() {
+        let mut config = Config::default();
+        config.locks.num = "; ; ; 00FF00".parse().unwrap();
+        let fixture = Fixture::with(&config, Duration::from_secs(3600));
+        fixture.wait_for_colors(["FFFFFF"; 4]);
+        fixture
+            .virtual_keyboard
+            .push([led(LedCode::LED_NUML, true)]);
+        fixture.wait_for_colors(["FFFFFF", "FFFFFF", "FFFFFF", "00FF00"]);
+        fixture
+            .virtual_keyboard
+            .push([led(LedCode::LED_NUML, false)]);
+        fixture.wait_for_colors(["FFFFFF"; 4]);
     }
 
     #[test]

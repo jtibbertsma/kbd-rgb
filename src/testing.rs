@@ -43,7 +43,7 @@ impl Rig {
             now,
             default_color,
             config.undo_depth,
-            config.caps.clone(),
+            &config.locks,
             config.effects(),
         );
         Rig { state, now }
@@ -109,7 +109,7 @@ pub(crate) fn restarted_lights<W: LedWriter>(
         boot,
         default_color,
         config.undo_depth,
-        config.caps.clone(),
+        &config.locks,
         config.effects(),
     );
     let output = Output::new(leds, config.frame, config.visible_step);

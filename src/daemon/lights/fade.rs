@@ -1,9 +1,9 @@
-//! Computes the color of a zone at a given time, for effects, transitions, and caps lock.
+//! Computes the color of a zone at a given time, for effects and transitions.
 
 use std::time::{Duration, Instant};
 
 use crate::color::Color;
-use crate::daemon::config::{CapsLock, Effects};
+use crate::daemon::config::Effects;
 use crate::ease::Ease;
 use crate::setting::{Effect, Pattern};
 use crate::zone::Zone;
@@ -65,16 +65,6 @@ pub(super) fn effect_color(
             blend(2, |i| colors[i], |_| *ease, position)
         }
     }
-}
-
-pub(super) fn caps_color(settings: &CapsLock, elapsed: Duration) -> Color {
-    let colors = &settings.colors;
-    blend(
-        colors.len(),
-        |i| colors[i],
-        |_| settings.ease,
-        steps(elapsed, settings.delay),
-    )
 }
 
 /// A single fade from a zone's previous color to its new color.
@@ -271,34 +261,6 @@ mod tests {
         assert_eq!(at(&effect, Zone::Left, 0.5), bright.mix(dim, 0.5));
         assert_eq!(at(&effect, Zone::Left, 1.0), dim);
         assert_eq!(at(&effect, Zone::Left, 2.0), bright);
-    }
-
-    #[test]
-    fn caps_lock_keeps_the_left_zone_red_most_of_the_time() {
-        let settings = CapsLock::default();
-        let around = settings.delay * u32::try_from(settings.colors.len()).unwrap();
-        let samples = 1000;
-        let red = (0..samples)
-            .filter(|&i| caps_color(&settings, around * i / samples) == color("FF0000"))
-            .count();
-        assert!(red > 500, "red in {red} of 1000 samples");
-    }
-
-    /// The left zone gets one new color per frame. At least two frames must be in the white part of
-    /// the fade for the flash to be visible, regardless of when the frames start.
-    #[test]
-    fn caps_lock_flashes_white_for_at_least_2_frames_however_the_frames_line_up() {
-        let settings = CapsLock::default();
-        let frame = Duration::from_millis(100);
-        let frames_around = 14;
-        for phase in 0..10 {
-            let first = Duration::from_millis(phase * 10);
-            let white = (0..frames_around)
-                .map(|k| caps_color(&settings, first + frame * k))
-                .filter(|shown| !shown.differs_visibly_from(Color::WHITE, 4))
-                .count();
-            assert!(white >= 2, "phase {phase}: {white} white frames");
-        }
     }
 
     fn transition(curve: Ease) -> (Transition, Instant) {

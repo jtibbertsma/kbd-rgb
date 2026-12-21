@@ -37,18 +37,19 @@
 # A name for each palette color, for the color dialog.
 #names = ["white", "red", "orange", "yellow", "green", "teal", "sky blue", "blue", "purple", "pink"]
 
-[caps]
-# The colors that the left zone fades through while caps lock is on.
-#colors = ["FF0000", "FF0000", "FF0000", "FF0000", "FF0000", "FFFFFF", "FFFFFF"]
+[locks]
+# The color or effect of each zone while caps lock is on, in the syntax of the color dialog. A
+# semicolon separates the zones, in the order left, center, right, numpad. A zone that is left out or
+# empty keeps its own color or effect, so "" turns the indicator off.
+#caps = "FF0000 FF0000 FF0000 FF0000 FF0000 FFFFFF FFFFFF 0.2 0,0,0.2,1; FFFFFF; FFFFFF; FFFFFF"
 
-# The time to fade from one caps lock color to the next.
-#delay = 0.2
+# The color or effect of each zone while num lock is on, in the same syntax as caps.
+#num = ""
 
-# The easing curve of the caps lock fades.
-#ease = "0,0,0.2,1"
-
-# The color of the other zones while caps lock is on.
-#other = "FFFFFF"
+# The color or effect of each zone while scroll lock is on, in the same syntax as caps. In a zone
+# that several indicators set, caps lock has priority over num lock, and num lock has priority over
+# scroll lock.
+#scroll = ""
 
 [cycle]
 # The default time per color for a cycle.
@@ -81,6 +82,12 @@
 
 # The caps lock LED files. The daemon reads them at startup to check whether caps lock is on.
 #caps-glob = "/sys/class/leds/input*::capslock/brightness"
+
+# The num lock LED files. The daemon reads them at startup to check whether num lock is on.
+#num-glob = "/sys/class/leds/input*::numlock/brightness"
+
+# The scroll lock LED files. The daemon reads them at startup to check whether scroll lock is on.
+#scroll-glob = "/sys/class/leds/input*::scrolllock/brightness"
 
 # The file that stores each zone's color or effect across restarts.
 #state-file = "/var/lib/kbd-rgb/state.json"

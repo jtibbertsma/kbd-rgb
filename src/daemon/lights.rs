@@ -21,6 +21,7 @@ use self::output::{Output, bar_last};
 use self::state::{Changed, State};
 use self::store::{Saved, Store};
 use crate::action::Action;
+use crate::daemon::config::Lock;
 use crate::leds::LedWriter;
 use crate::request::ZoneStatus;
 use crate::setting::{Setting, SpeedChange};
@@ -45,7 +46,8 @@ pub(crate) enum Command {
     },
     Undo,
     Redo,
-    CapsLock(bool),
+    /// A lock was turned on (`true`) or off (`false`).
+    Lock(Lock, bool),
 }
 
 enum Message {
@@ -153,7 +155,7 @@ impl<W: LedWriter> Lights<W> {
                 log::info!("redo: {}", self.scene_text());
                 changed
             }
-            Command::CapsLock(on) => self.state.set_caps_lock(on, now),
+            Command::Lock(lock, on) => self.state.set_lock(lock, on, now),
         };
         self.draw(&changed.zones, now);
         self.save_if_changed(&changed);
@@ -472,7 +474,7 @@ mod tests {
         let mut fixture = Fixture::new();
         fixture
             .lights
-            .carry_out(Command::CapsLock(true), fixture.now);
+            .carry_out(Command::Lock(Lock::Caps, true), fixture.now);
         assert_eq!(
             fixture.leds.colors(),
             ["FF0000", "FFFFFF", "FFFFFF", "FFFFFF"]
@@ -482,7 +484,7 @@ mod tests {
         fixture.kbdrgb("color 8800FF");
         fixture
             .lights
-            .carry_out(Command::CapsLock(false), fixture.now);
+            .carry_out(Command::Lock(Lock::Caps, false), fixture.now);
         assert_eq!(fixture.leds.colors(), ["8800FF"; 4]);
         assert_eq!(fixture.lights.next_due(), None);
     }
@@ -511,7 +513,7 @@ mod tests {
         fixture.kbdrgb("color -z extra -t 5 FF00AA");
         fixture
             .lights
-            .carry_out(Command::CapsLock(true), fixture.now);
+            .carry_out(Command::Lock(Lock::Caps, true), fixture.now);
         let status = fixture.lights.status(fixture.now);
         let texts = Zone::ALL.map(|zone| text::describe(&status[zone].setting));
         assert_eq!(
@@ -674,8 +676,8 @@ mod tests {
         fixture.leds.take();
         let now = fixture.now;
         for (command, bar) in [
-            (Command::CapsLock(true), Left),
-            (Command::CapsLock(false), Extra),
+            (Command::Lock(Lock::Caps, true), Left),
+            (Command::Lock(Lock::Caps, false), Extra),
             (Command::Undo, Center),
             (Command::Redo, Extra),
         ] {

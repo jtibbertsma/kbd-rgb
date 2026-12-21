@@ -1,7 +1,7 @@
 # kbd-rgb
 
 RGB keyboard control for System76 laptops: set colors and effects from the command line or with
-Menu-key combos, and get a caps lock indicator.
+Menu-key combos, and get indicators for caps lock, num lock and scroll lock.
 
 It's written for, and only tested on, the Serval WS serw14. `/sys/class/dmi/id/product_version`
 contains your laptop's model. The serw14's keyboard has four lighting zones (left, center, right, and
@@ -82,7 +82,8 @@ The driver also gives the light bar on the back of the laptop the color of the z
 last. The daemon picks one zone for the light bar to follow, and writes that zone last. While anything
 is fading, it's the most central zone with an effect, or the most central fading zone if no zone has an
 effect. While nothing is fading, it's the most central zone that the last change set. From the most
-central, the order is center, right, left, numpad. While caps lock is on, it's the left zone.
+central, the order is center, right, left, numpad. While a lock key is on, the daemon picks the zone the
+same way, but the lock indicator's setting of a zone replaces the zone's own setting.
 
 Without the daemon running, `kbdrgb` can only set plain colors, set the brightness, and print the colors.
 
@@ -137,7 +138,9 @@ brought back. Its zone goes back to what it was set to before. Redo works until 
 history starts fresh when the daemon restarts.
 
 **Caps lock:** while it's on, the left zone stays red with a quick flash of white and the other zones
-are white. Your colors and effects come back when you turn it off.
+are white. Your colors and effects come back when you turn it off. Num lock and scroll lock have no
+indicator unless you set one. The `[locks]` settings change all three indicators (see
+[Settings](#settings)).
 
 ### Color dialog
 
@@ -180,20 +183,28 @@ sudoedit /etc/kbd-rgb/config.toml
 sudo systemctl restart kbd-rgb
 ```
 
-For example, these lines change the key to hold and the caps lock indicator:
+For example, these lines change the key to hold and the lock indicators:
 
 ```toml
 mod-key = "RIGHTMETA"
 
-[caps]
-colors = ["FF0000", "0000FF"]
-delay = 0.5
+[locks]
+caps = "FF0000 0000FF 0.5; FFFFFF; FFFFFF; pulse FF0000"
+num = "; ; ; 00FF00"
 ```
+
+`caps`, `num` and `scroll` have a color or effect for each zone in the syntax of the
+[color dialog](#color-dialog). A semicolon separates the zones, in the order left, center, right,
+numpad. A zone that is left out or empty keeps its own color or effect, so `""` turns an indicator off.
+In a zone that several indicators set, caps lock has priority over num lock, and num lock has priority
+over scroll lock. An effect starts from its first color when
+its lock turns on. A plain color can't have a time or a curve, because the indicator has no color to
+fade from.
 
 Installing again never replaces your file. The settings include:
 
 - `[palette]`: the colors for 0–9, and their names in the color dialog
-- `[caps]`: the caps lock indicator
+- `[locks]`: the caps lock, num lock and scroll lock indicators
 - `undo-depth`: how many changes undo goes back through
 - `[cycle]`, `[rainbow]`, `[pulse]`: the effects' defaults
 - `frame`, `visible-step`: how often a fading zone gets a new color, and how much the color has to

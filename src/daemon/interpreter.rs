@@ -371,6 +371,7 @@ fn zone_of(key: KeyCode) -> Option<Target> {
         | K::KEY_F12
         | K::KEY_SYSRQ
         | K::KEY_PRINT
+        | K::KEY_SCROLLLOCK
         | K::KEY_INSERT
         | K::KEY_DELETE
         | K::KEY_O
@@ -478,7 +479,7 @@ mod tests {
             }
             Instruction::Lights(Command::Undo) => "undo".to_owned(),
             Instruction::Lights(Command::Redo) => "redo".to_owned(),
-            Instruction::Lights(Command::CapsLock(on)) => format!("caps lock {on}"),
+            Instruction::Lights(Command::Lock(lock, on)) => format!("{lock} {on}"),
             Instruction::Lights(Command::Run { actions, new_step }) => {
                 let actions: Vec<String> = actions.iter().map(Action::to_string).collect();
                 format!(
@@ -806,6 +807,7 @@ mod tests {
             (KeyCode::KEY_COMMA, Zone::Center),
             (KeyCode::KEY_O, Zone::Right),
             (KeyCode::KEY_RIGHT, Zone::Right),
+            (KeyCode::KEY_SCROLLLOCK, Zone::Right),
             (KeyCode::KEY_HOME, Zone::Extra),
             (KeyCode::KEY_KP0, Zone::Extra),
         ] {

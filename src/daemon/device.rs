@@ -104,9 +104,9 @@ impl Features {
     /// The features of `keyboard` that the virtual keyboard needs. Other features, such as
     /// autorepeat, are left out.
     ///
-    /// The virtual keyboard needs LEDs so that the daemon can detect caps lock. The desktop can't
-    /// set the LEDs of the grabbed keyboard, but it sets the caps lock LED of the virtual keyboard,
-    /// and the daemon reads that change.
+    /// The virtual keyboard needs LEDs so that the daemon can detect the locks. The
+    /// desktop can't set the LEDs of the grabbed keyboard, but it sets the LEDs of the virtual
+    /// keyboard, and the daemon reads those changes.
     pub(crate) fn of(keyboard: &evdev::Device) -> Self {
         fn codes<T: evdev::EvdevEnum>(
             supported: Option<&evdev::AttributeSetRef<T>>,
@@ -243,9 +243,9 @@ pub(crate) fn find_keyboard(device: &str) -> Option<PathBuf> {
         .map(|(path, _)| path)
 }
 
-/// True if any of the caps lock LED files that match `pattern` is on. The daemon only calls this at
-/// startup. Later changes arrive as LED events.
-pub(crate) fn caps_lock_on(pattern: &str) -> bool {
+/// True if any of the LEDs whose brightness files match `pattern` is on. The daemon only calls this at startup
+/// for the lock LEDs. Later changes arrive as LED events.
+pub(crate) fn led_on(pattern: &str) -> bool {
     let Ok(leds) = glob::glob(pattern) else {
         return false;
     };
@@ -283,15 +283,15 @@ mod tests {
     }
 
     #[test]
-    fn caps_lock_is_on_if_any_caps_lock_led_is_lit() {
+    fn a_lock_is_on_if_any_of_its_leds_is_lit() {
         let directory = tempfile::tempdir().unwrap();
         let pattern = format!("{}/input*::capslock", directory.path().display());
-        assert!(!caps_lock_on(&pattern), "no LEDs");
+        assert!(!led_on(&pattern), "no LEDs");
         fs::write(directory.path().join("input3::capslock"), "0\n").unwrap();
         fs::write(directory.path().join("input7::capslock"), "0\n").unwrap();
-        assert!(!caps_lock_on(&pattern), "both LEDs off");
+        assert!(!led_on(&pattern), "both LEDs off");
         fs::write(directory.path().join("input7::capslock"), "1\n").unwrap();
-        assert!(caps_lock_on(&pattern), "one LED on");
+        assert!(led_on(&pattern), "one LED on");
     }
 
     const TEST_NAME: &str = "kbd-rgb test keyboard";
