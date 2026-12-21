@@ -16,8 +16,8 @@ See [Using it with other input tools](#using-it-with-other-input-tools).
 
 ## Install
 
-Requirements: System76's `system76` driver (from `system76-dkms`) with a 4-zone RGB keyboard, the Rust
-toolchain (`cargo`, to build it), `zenity` (for the color dialog), and systemd.
+Requirements: System76's `system76` driver (from `system76-dkms`) with a 4-zone RGB keyboard, Rust 1.91
+or newer (`cargo`, to build it), `zenity` (for the color dialog), and systemd.
 
 ```sh
 git clone https://github.com/jtibbertsma/kbd-rgb.git

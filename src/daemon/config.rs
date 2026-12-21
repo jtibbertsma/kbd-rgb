@@ -33,10 +33,6 @@ pub(crate) struct Config {
     pub(crate) visible_step: NonZeroU32,
     pub(crate) palette: Palette,
     pub(crate) locks: Locks,
-    /// Always `None`. Earlier versions had a `[caps]` table. If a settings file still has one, this
-    /// field fails to deserialize with an error that says where its settings went.
-    #[serde(rename = "caps")]
-    pub(crate) _caps: Option<MovedToLocks>,
     pub(crate) cycle: CycleSettings,
     pub(crate) rainbow: RainbowSettings,
     pub(crate) pulse: PulseSettings,
@@ -143,19 +139,6 @@ pub(crate) enum IndicatorError {
         "{0} zone: A lock indicator's color is set at once, so it can't have a time or a curve."
     )]
     ColorFades(Zone),
-}
-
-/// A `caps` key at the top level of the settings file, which is always rejected.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct MovedToLocks;
-
-impl<'de> Deserialize<'de> for MovedToLocks {
-    fn deserialize<D: Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
-        Err(D::Error::custom(
-            "The caps lock indicator is set in the [locks] table now, with one string such as \
-             caps = \"FF0000 FFFFFF 0.5; FFFFFF\".",
-        ))
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -360,7 +343,6 @@ impl Default for Config {
             visible_step: NonZeroU32::new(32).expect("32 isn't 0"),
             palette: Palette::default(),
             locks: Locks::default(),
-            _caps: None,
             cycle: CycleSettings::default(),
             rainbow: RainbowSettings::default(),
             pulse: PulseSettings::default(),
@@ -720,9 +702,6 @@ mod tests {
     )]
     #[case("[locks]\ncaps = 5", "invalid type: integer")]
     #[case("[locks]\nkana = \"\"", "unknown field `kana`")]
-    #[case("[caps]", "in the [locks] table now")]
-    #[case("[caps]\ndelay = 0.2", "in the [locks] table now")]
-    #[case("caps = \"FF0000\"", "in the [locks] table now")]
     #[case("[cycle]\ndelay = 0.05", "The time must be from 0.1 to 60 seconds.")]
     #[case(
         "[rainbow]\ncolors = [\"FF0000\"]",
