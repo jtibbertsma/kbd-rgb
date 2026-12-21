@@ -148,14 +148,36 @@ mod tests {
     /// The user can write to the socket directly, so the daemon has to validate every request
     /// instead of assuming that it came from `kbdrgb`.
     #[rstest]
-    #[case(json!({"Run": [{"target": "top", "change": {"Color": {"color": "FF0000", "fade": 0.0, "curve": "linear"}}}]}))]
-    #[case(json!({"Run": [{"target": "all", "change": {"Color": {"color": "zzz", "fade": 0.0, "curve": "linear"}}}]}))]
-    #[case(json!({"Run": [{"target": "all", "change": {"Color": {"color": "FF0000", "fade": 61.0, "curve": "linear"}}}]}))]
-    #[case(json!({"Run": [{"target": "all", "change": {"Color": {"color": "FF0000", "fade": -1.0, "curve": "linear"}}}]}))]
-    #[case(json!({"Run": [{"target": "all", "change": {"Color": {"color": "FF0000", "fade": 0.0, "curve": "2,0,0,1"}}}]}))]
-    #[case(json!({"Run": [{"target": "all", "change": {"Effect": {"pattern": {"Rainbow": {"ease": "linear"}}, "period": 0.01, "time_limit": null}}}]}))]
-    #[case(json!({"Run": [{"target": "all", "change": {"Effect": {"pattern": {"Rainbow": {"ease": "linear"}}, "period": null, "time_limit": 1e9}}}]}))]
-    #[case(json!({"Run": [{"target": "all", "change": {"Effect": {"pattern": {"Cycle": [{"color": "FF0000", "curve": "linear"}]}, "period": null, "time_limit": null}}}]}))]
+    #[case(json!({"Run": [{"target": "top", "change": {
+        "Color": {"color": "FF0000", "fade": 0.0, "curve": "linear"}
+    }}]}))]
+    #[case(json!({"Run": [{"target": "all", "change": {
+        "Color": {"color": "zzz", "fade": 0.0, "curve": "linear"}
+    }}]}))]
+    #[case(json!({"Run": [{"target": "all", "change": {
+        "Color": {"color": "FF0000", "fade": 61.0, "curve": "linear"}
+    }}]}))]
+    #[case(json!({"Run": [{"target": "all", "change": {
+        "Color": {"color": "FF0000", "fade": -1.0, "curve": "linear"}
+    }}]}))]
+    #[case(json!({"Run": [{"target": "all", "change": {
+        "Color": {"color": "FF0000", "fade": 0.0, "curve": "2,0,0,1"}
+    }}]}))]
+    #[case(json!({"Run": [{"target": "all", "change": {"Effect": {
+        "pattern": {"Rainbow": {"ease": "linear"}},
+        "period": 0.01,
+        "time_limit": null
+    }}}]}))]
+    #[case(json!({"Run": [{"target": "all", "change": {"Effect": {
+        "pattern": {"Rainbow": {"ease": "linear"}},
+        "period": null,
+        "time_limit": 1e9
+    }}}]}))]
+    #[case(json!({"Run": [{"target": "all", "change": {"Effect": {
+        "pattern": {"Cycle": [{"color": "FF0000", "curve": "linear"}]},
+        "period": null,
+        "time_limit": null
+    }}}]}))]
     #[case(json!({"Explode": []}))]
     #[case(json!("hello"))]
     fn a_request_with_a_value_that_is_not_allowed_is_malformed(#[case] request: serde_json::Value) {
@@ -169,7 +191,9 @@ mod tests {
 
     #[test]
     fn the_same_request_with_allowed_values_is_read() {
-        let request = json!({"Run": [{"target": "all", "change": {"Color": {"color": "FF0000", "fade": 2.0, "curve": "ease-in"}}}]});
+        let request = json!({"Run": [{"target": "all", "change": {
+            "Color": {"color": "FF0000", "fade": 2.0, "curve": "ease-in"}
+        }}]});
         let line = format!("{request}\n");
         let read: Request = read(line.as_bytes(), 65536).unwrap();
         assert_eq!(read, self::request("color -t 2 -e ease-in FF0000"));
