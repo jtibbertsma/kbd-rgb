@@ -220,11 +220,13 @@ fn run(config: &Config, keyboard_path: &Path, desktop: &Arc<dyn Desktop>) -> any
     forwarder.run(stop.as_fd(), system.stable_after, recovered)
 }
 
-/// The zero point of the monotonic clock, which is when the machine booted. Effects are timed from
-/// this point, so a saved effect continues at the same position after the daemon restarts.
+/// The zero point of the monotonic clock, which is when the machine booted. The positions of the
+/// scene's effects are counted from this point, because it stays the same when the daemon restarts.
+/// Together with the paused time and the offsets in the state file, this lets a saved effect
+/// continue as if the daemon had kept running.
 fn clock_zero() -> Instant {
-    // `CLOCK_MONOTONIC` is the time since boot, so subtracting it from the current time gives the
-    // boot time.
+    // `Instant` can't be created from a clock reading, so subtract the reading from the current
+    // time. `Instant` uses `CLOCK_MONOTONIC` too, so time spent in suspend doesn't affect the result.
     let now = Instant::now();
     nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC)
         .ok()
