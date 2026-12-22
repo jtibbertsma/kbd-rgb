@@ -13,7 +13,8 @@ use wait_timeout::ChildExt;
 
 /// Opens notifications and dialogs on the user's desktop.
 pub(crate) trait Desktop: Send + Sync {
-    /// Sends a desktop notification. Returns true if the notification was sent.
+    /// Sends a desktop notification. Returns true if the notification was sent. This can block for
+    /// several seconds.
     fn notify(&self, summary: &str, body: &str) -> bool;
 
     /// Opens an input window that contains `prompt` and a text entry that starts with `initial`.

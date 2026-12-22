@@ -197,6 +197,7 @@ struct FakeDesktopState {
     answer_when_closed: bool,
     errors_fail: bool,
     notifications_hidden: bool,
+    notifications_blocked: bool,
     prompts: Vec<String>,
     entries: Vec<String>,
     errors: Vec<String>,
@@ -224,6 +225,11 @@ impl FakeDesktop {
     /// If `hidden` is true, notifications fail, like they do when nobody is logged in.
     pub(crate) fn hide_notifications(&self, hidden: bool) {
         self.state.lock().unwrap().notifications_hidden = hidden;
+    }
+
+    /// If `blocked` is true, [`Desktop::notify`] blocks until this is called with false.
+    pub(crate) fn block_notifications(&self, blocked: bool) {
+        self.state.lock().unwrap().notifications_blocked = blocked;
     }
 
     pub(crate) fn prompts(&self) -> Vec<String> {
@@ -256,6 +262,7 @@ impl FakeDesktop {
 
 impl Desktop for FakeDesktop {
     fn notify(&self, summary: &str, body: &str) -> bool {
+        wait_for(|| !self.state.lock().unwrap().notifications_blocked);
         let mut state = self.state.lock().unwrap();
         if state.notifications_hidden {
             return false;

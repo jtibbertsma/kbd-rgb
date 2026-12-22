@@ -15,6 +15,7 @@
 //! - The `dialog` thread opens the color dialog and waits for the user's input.
 //! - The `sleep` thread receives a signal from logind before the system sleeps and after it wakes
 //!   up. The main thread keeps the keyboard released while the system sleeps.
+//! - The `problem` thread sends the notification that the daemon is working again.
 //!
 //! Mod key combos, the `kbdrgb` command, and the color dialog all change the colors by sending a
 //! `Command` to the `lights` thread. `Command::Run` contains the `Action`s that set a color or
@@ -215,7 +216,7 @@ fn run(config: &Config, keyboard_path: &Path, desktop: &Arc<dyn Desktop>) -> any
         palette: config.palette.clone(),
         dialog: None,
     };
-    let recovered = || problem::recovered(&system.problem_file, desktop.as_ref());
+    let recovered = || problem::recovered(&system.problem_file, Arc::clone(desktop));
     forwarder.run(stop.as_fd(), system.stable_after, recovered)
 }
 

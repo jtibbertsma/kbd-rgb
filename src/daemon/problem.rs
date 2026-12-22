@@ -5,7 +5,8 @@
 
 use std::num::NonZeroU32;
 use std::path::Path;
-use std::{fs, io};
+use std::sync::Arc;
+use std::{fs, io, thread};
 
 use serde::{Deserialize, Serialize};
 
@@ -93,19 +94,28 @@ pub(crate) fn report(
     }
 }
 
-/// Deletes the problem file. If the desktop user was notified about the problem, this sends a
-/// notification that the daemon is working again.
-pub(crate) fn recovered(file: &Path, desktop: &dyn Desktop) {
+/// Deletes the problem file. If the desktop user was notified about the problem, this starts the
+/// `problem` thread, which sends a notification that the daemon is working again. The main thread
+/// can't send it, because [`Desktop::notify`] blocks, and typing could stall.
+pub(crate) fn recovered(file: &Path, desktop: Arc<dyn Desktop>) {
     let Some(record) = load(file) else { return };
     // Ignore the error. A leftover problem file does no harm.
     let _ = fs::remove_file(file);
-    if record.notified {
-        desktop.notify(
-            "Keyboard colors are working again",
-            "The kbd-rgb service is running.",
-        );
-    }
     log::info!("recovered from: {}", record.key);
+    if !record.notified {
+        return;
+    }
+    let started = thread::Builder::new()
+        .name("problem".to_owned())
+        .spawn(move || {
+            desktop.notify(
+                "Keyboard colors are working again",
+                "The kbd-rgb service is running.",
+            )
+        });
+    if let Err(error) = started {
+        log::warn!("can't start the problem thread: {error}");
+    }
 }
 
 #[cfg(test)]
@@ -113,11 +123,11 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::testing::FakeDesktop;
+    use crate::testing::{FakeDesktop, wait_for};
 
     struct Fixture {
         file: PathBuf,
-        desktop: FakeDesktop,
+        desktop: Arc<FakeDesktop>,
         _directory: tempfile::TempDir,
     }
 
@@ -127,7 +137,7 @@ mod tests {
             let file = directory.path().join("run").join("problem.json");
             Fixture {
                 file,
-                desktop: FakeDesktop::default(),
+                desktop: Arc::default(),
                 _directory: directory,
             }
         }
@@ -138,13 +148,13 @@ mod tests {
                     problem,
                     &self.file,
                     NonZeroU32::new(3).unwrap(),
-                    &self.desktop,
+                    self.desktop.as_ref(),
                 );
             }
         }
 
         fn recovered(&self) {
-            recovered(&self.file, &self.desktop);
+            recovered(&self.file, self.desktop.clone());
         }
 
         fn notified(&self) -> usize {
@@ -194,12 +204,23 @@ mod tests {
         let fixture = Fixture::new();
         fixture.report(&not_found("x"), 3);
         fixture.recovered();
+        wait_for(|| fixture.notified() == 2);
         let notifications = fixture.desktop.notifications();
-        assert_eq!(notifications.len(), 2);
         assert_eq!(notifications[1].0, "Keyboard colors are working again");
         assert!(!fixture.file.exists());
         fixture.recovered();
         assert_eq!(fixture.notified(), 2);
+    }
+
+    #[test]
+    fn recovery_does_not_wait_for_the_notification() {
+        let fixture = Fixture::new();
+        fixture.report(&not_found("x"), 3);
+        fixture.desktop.block_notifications(true);
+        fixture.recovered();
+        assert_eq!(fixture.notified(), 1);
+        fixture.desktop.block_notifications(false);
+        wait_for(|| fixture.notified() == 2);
     }
 
     #[test]
