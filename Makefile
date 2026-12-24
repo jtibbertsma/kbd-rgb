@@ -3,6 +3,7 @@
 #   make                 builds the daemon and the kbdrgb command, as you
 #   sudo make install    installs them and starts the kbd-rgb service
 #   sudo make uninstall  stops the service and removes everything that install added
+#   make hooks           enables the pre-commit hook in this clone
 #
 # "sudo make install" doesn't build anything, so that cargo never runs as root. It fails if the
 # binaries are missing or older than the code.
@@ -21,7 +22,7 @@ SETTINGS := /etc/kbd-rgb/config.toml
 # sudo.
 INSTALL_USER ?= $(SUDO_USER)
 
-.PHONY: build install uninstall
+.PHONY: build install uninstall hooks
 
 build: $(BUILT)
 
@@ -71,3 +72,6 @@ uninstall:
 		done; \
 	fi
 	@echo "kbd-rgb uninstalled."
+
+hooks:
+	git config core.hooksPath .githooks

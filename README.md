@@ -259,6 +259,14 @@ and it only runs when asked for:
 cargo test -- --ignored
 ```
 
+To run the formatting check, clippy and the tests before every commit, enable the pre-commit hook:
+
+```sh
+make hooks
+```
+
+If a check fails, the commit is stopped. `git commit --no-verify` skips the checks.
+
 ## Uninstall
 
 ```sh

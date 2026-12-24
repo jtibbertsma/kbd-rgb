@@ -1,0 +1,7 @@
+#!/bin/sh
+# Stops a commit if the formatting check, clippy or a test fails. It checks the files in the working
+# tree, including changes that aren't staged. "make hooks" enables it.
+set -e
+cargo fmt --check
+cargo clippy --all-targets --quiet -- -D warnings
+cargo test --quiet
