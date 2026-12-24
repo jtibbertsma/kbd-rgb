@@ -155,7 +155,7 @@ fn run(config: &Config, keyboard_path: &Path, desktop: &Arc<dyn Desktop>) -> any
 
     let store = Store::new(&system.state_file);
     let default_color = config.palette.colors[0];
-    let saved = store.load(default_color);
+    let saved = store.load(default_color, config.undo_depth);
     let boot = clock_zero();
     let clock = Clock::new(saved.paused, now.saturating_duration_since(boot));
     let mut state = State::new(
@@ -163,7 +163,7 @@ fn run(config: &Config, keyboard_path: &Path, desktop: &Arc<dyn Desktop>) -> any
         saved.offsets,
         boot,
         default_color,
-        config.undo_depth,
+        saved.history,
         &config.locks,
         config.effects(),
     );

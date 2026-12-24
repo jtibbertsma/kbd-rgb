@@ -6,20 +6,47 @@ use super::state::Scene;
 
 /// The scenes for undo and redo. `past` and `future` can each contain up to `depth` scenes. When
 /// one of them is full, its oldest scene is removed to make room for a new one.
-#[derive(Debug)]
-pub(super) struct History {
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct History {
     past: VecDeque<Scene>,
     future: VecDeque<Scene>,
     depth: usize,
 }
 
 impl History {
-    pub(super) fn new(depth: NonZeroUsize) -> Self {
+    pub(crate) fn new(depth: NonZeroUsize) -> Self {
         History {
             past: VecDeque::new(),
             future: VecDeque::new(),
             depth: depth.get(),
         }
+    }
+
+    /// A history with the scenes that were in `past` and `future` when they were saved, in the
+    /// same order. If one of them has more than `depth` scenes, its first scenes are dropped.
+    pub(super) fn restored(
+        depth: NonZeroUsize,
+        past: impl IntoIterator<Item = Scene>,
+        future: impl IntoIterator<Item = Scene>,
+    ) -> Self {
+        let mut history = History::new(depth);
+        for scene in past {
+            push_bounded(&mut history.past, scene, history.depth);
+        }
+        for scene in future {
+            push_bounded(&mut history.future, scene, history.depth);
+        }
+        history
+    }
+
+    /// The scenes for undo, from the oldest to the newest.
+    pub(super) fn past(&self) -> &VecDeque<Scene> {
+        &self.past
+    }
+
+    /// The scenes for redo. The last one is the next one to redo.
+    pub(super) fn future(&self) -> &VecDeque<Scene> {
+        &self.future
     }
 
     /// Saves `scene` for undo, and clears the scenes for redo.
@@ -161,5 +188,16 @@ mod tests {
             assert_eq!(&now, expected);
         }
         assert_eq!(history.undo(&now, solid("ABCDEF")), solid("ABCDEF"));
+    }
+
+    #[test]
+    fn a_restored_history_keeps_the_scenes_closest_to_the_current_one() {
+        let scenes: Vec<Scene> = (0..5).map(|i| solid(&format!("00000{i}"))).collect();
+        let depth = NonZeroUsize::new(2).unwrap();
+        let mut history = History::restored(depth, scenes.clone(), scenes.clone());
+        assert_eq!(history.to_string(), "2 to undo, 2 to redo");
+        assert_eq!(history.redo(&white()), Some(scenes[4].clone()));
+        assert_eq!(history.undo(&scenes[4], white()), white());
+        assert_eq!(history.undo(&white(), white()), scenes[4]);
     }
 }

@@ -6,7 +6,7 @@
 pub(crate) mod clock;
 mod fade;
 mod frames;
-mod history;
+pub(crate) mod history;
 pub(crate) mod output;
 pub(crate) mod state;
 pub(crate) mod store;
@@ -18,7 +18,7 @@ use std::{fmt, io};
 
 use self::clock::Clock;
 use self::output::{Output, bar_last};
-use self::state::{Changed, State};
+use self::state::State;
 use self::store::{Saved, Store};
 use crate::action::Action;
 use crate::daemon::locks::Lock;
@@ -92,8 +92,8 @@ impl LightsHandle {
 }
 
 /// The lights. `state` computes the color of each zone, `output` writes the colors to the keyboard,
-/// and `store` saves the scene to the state file. Every time is in effect time, except the
-/// parameters named `real`, which are in real time.
+/// and `store` saves the scene and the history to the state file. Every time is in effect time,
+/// except the parameters named `real`, which are in real time.
 #[derive(Debug)]
 pub(crate) struct Lights<W> {
     state: State,
@@ -123,6 +123,11 @@ impl<W: LedWriter> Lights<W> {
     }
 
     fn carry_out(&mut self, command: Command, now: Instant) {
+        // A new undo step changes the history even if the scene stays the same.
+        let new_step = matches!(
+            command,
+            Command::Run { new_step: true, .. } | Command::ChangeSpeed { new_step: true, .. }
+        );
         let changed = match command {
             Command::Run { actions, new_step } => {
                 for action in &actions {
@@ -158,7 +163,9 @@ impl<W: LedWriter> Lights<W> {
             Command::Lock(lock, on) => self.state.set_lock(lock, on, now),
         };
         self.draw(&changed.zones, now);
-        self.save_if_changed(&changed);
+        if new_step || changed.scene {
+            self.save();
+        }
     }
 
     /// The zone that the light bar should match. If no zone is fading, this is the most central
@@ -192,7 +199,9 @@ impl<W: LedWriter> Lights<W> {
                 .collect();
             log::info!("ended: {}", colors.join(" "));
         }
-        self.save_if_changed(&ended);
+        if ended.scene {
+            self.save();
+        }
     }
 
     fn draw(&mut self, zones: &[Zone], now: Instant) {
@@ -207,17 +216,12 @@ impl<W: LedWriter> Lights<W> {
         self.output.schedule(&self.state.fading(), now);
     }
 
-    fn save_if_changed(&self, changed: &Changed) {
-        if changed.scene {
-            self.save();
-        }
-    }
-
     fn save(&self) {
         let saved = Saved {
             scene: self.state.scene().clone(),
             paused: self.clock.paused(),
             offsets: self.state.scene_offsets(),
+            history: self.state.history().clone(),
         };
         if let Err(error) = self.store.save(&saved) {
             log::warn!("save failed: {error}");
@@ -431,10 +435,12 @@ mod tests {
     }
 
     #[test]
-    fn the_undo_history_does_not_come_back_after_a_restart() {
+    fn undo_and_redo_still_work_after_a_restart() {
         let mut fixture = Fixture::new();
         fixture.kbdrgb("color 111111");
         fixture.kbdrgb("color 444444");
+        fixture.kbdrgb("color 777777");
+        fixture.lights.carry_out(Command::Undo, fixture.now);
         let leds = FakeLeds::default();
         let mut restarted = lights(
             &Config::default(),
@@ -444,9 +450,32 @@ mod tests {
         );
         assert_eq!(leds.colors(), ["444444"; 4]);
         restarted.carry_out(Command::Undo, fixture.now);
-        assert_eq!(leds.colors(), ["FFFFFF"; 4]);
+        assert_eq!(leds.colors(), ["111111"; 4]);
         restarted.carry_out(Command::Redo, fixture.now);
         assert_eq!(leds.colors(), ["444444"; 4]);
+        restarted.carry_out(Command::Redo, fixture.now);
+        assert_eq!(leds.colors(), ["777777"; 4]);
+    }
+
+    #[test]
+    fn a_new_undo_step_is_saved_even_if_the_scene_stays_the_same() {
+        let mut fixture = Fixture::new();
+        fixture.kbdrgb("color 111111");
+        fixture.lights.carry_out(Command::Undo, fixture.now);
+        assert_eq!(
+            fixture.saved()["history"]["future"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let command = Command::ChangeSpeed {
+            target: Target::All,
+            speed: SpeedChange::Faster,
+            new_step: true,
+        };
+        fixture.lights.carry_out(command, fixture.now);
+        assert_eq!(fixture.saved()["history"]["future"], json!([]));
     }
 
     #[test]
@@ -493,10 +522,7 @@ mod tests {
     fn a_timed_effect_ends_on_its_last_color_and_that_color_is_saved() {
         let mut fixture = Fixture::new();
         fixture.kbdrgb("pulse -z extra -t 1 -d 3 00ff88");
-        assert!(
-            !fixture.state_file.exists(),
-            "a timed effect doesn't change the scene"
-        );
+        assert_eq!(fixture.saved()["extra"], json!({"Color": "FFFFFF"}));
         fixture.run_for(3.5);
         let dim = "00140B";
         assert_eq!(fixture.leds.colors()[3], dim);

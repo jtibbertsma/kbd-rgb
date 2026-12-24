@@ -1,7 +1,6 @@
 //! Stores the setting of each zone, and computes the zone's color at a given time.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use super::fade::{SyncFade, Transition, effect_color, steps};
@@ -42,7 +41,7 @@ impl Overlay {
 pub(crate) struct Changed {
     /// The zones that the change was applied to, even if their color is still the same.
     pub(crate) zones: Vec<Zone>,
-    /// This is true if the scene changed and the state file needs to be saved.
+    /// True if the scene changed.
     pub(crate) scene: bool,
 }
 
@@ -103,7 +102,7 @@ impl State {
         offsets: Offsets,
         epoch: Instant,
         default_color: Color,
-        undo_depth: NonZeroUsize,
+        history: History,
         locks: &Locks,
         effects: Effects,
     ) -> Self {
@@ -116,7 +115,7 @@ impl State {
             scene,
             overlays: PerZone::from_fn(|_| None),
             sync_fades: PerZone::from_fn(|_| None),
-            history: History::new(undo_depth),
+            history,
         }
     }
 
@@ -235,7 +234,7 @@ impl State {
         }
     }
 
-    pub(crate) fn history(&self) -> &impl std::fmt::Display {
+    pub(crate) fn history(&self) -> &History {
         &self.history
     }
 
@@ -465,6 +464,8 @@ impl State {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
+
     use rstest::rstest;
 
     use super::*;

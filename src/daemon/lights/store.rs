@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::time::Duration;
 use std::{fs, io};
@@ -5,6 +6,7 @@ use std::{fs, io};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use super::history::History;
 use super::state::{Offsets, Scene};
 use crate::color::Color;
 use crate::setting::{Period, Setting};
@@ -18,6 +20,7 @@ pub(crate) struct Saved {
     pub(crate) paused: Duration,
     /// The offsets of the periods in the scene.
     pub(crate) offsets: Offsets,
+    pub(crate) history: History,
 }
 
 /// A period's offset in the state file.
@@ -27,8 +30,15 @@ struct SavedOffset {
     offset: f64,
 }
 
-/// The state file, which stores the scene and the timing of its effects across restarts. It
-/// contains each zone's setting under the zone's name.
+/// The history in the state file. `S` is a list of scenes.
+#[derive(Debug, Serialize, Deserialize)]
+struct SavedHistory<S> {
+    past: S,
+    future: S,
+}
+
+/// The state file, which stores the scene, the timing of its effects, and the history across
+/// restarts. It contains each zone's setting under the zone's name.
 #[derive(Debug)]
 pub(crate) struct Store {
     path: PathBuf,
@@ -40,12 +50,13 @@ impl Store {
     }
 
     /// Reads the state file. A zone is set to `default_color` if it is missing from the file or its
-    /// setting is invalid.
-    pub(crate) fn load(&self, default_color: Color) -> Saved {
+    /// setting is invalid. A scene in the history is skipped if any of its settings is invalid.
+    pub(crate) fn load(&self, default_color: Color, undo_depth: NonZeroUsize) -> Saved {
         let mut loaded = Saved {
             scene: Scene::filled(&Setting::Color(default_color)),
             paused: Duration::ZERO,
             offsets: Offsets::new(),
+            history: History::new(undo_depth),
         };
         let saved: Value =
             match fs::read_to_string(&self.path).map(|text| serde_json::from_str(&text)) {
@@ -80,6 +91,16 @@ impl Store {
                 .map(|saved| (saved.period, saved.offset))
                 .collect();
         }
+        if let Some(history) = saved
+            .get("history")
+            .and_then(|history| SavedHistory::<Vec<Value>>::deserialize(history).ok())
+        {
+            loaded.history = History::restored(
+                undo_depth,
+                valid_scenes(&history.past),
+                valid_scenes(&history.future),
+            );
+        }
         loaded
     }
 
@@ -96,6 +117,11 @@ impl Store {
             .map(|(&period, &offset)| SavedOffset { period, offset })
             .collect();
         contents.insert("offsets".to_owned(), serde_json::to_value(offsets)?);
+        let history = SavedHistory {
+            past: saved.history.past(),
+            future: saved.history.future(),
+        };
+        contents.insert("history".to_owned(), serde_json::to_value(history)?);
 
         if let Some(directory) = self.path.parent() {
             fs::create_dir_all(directory)?;
@@ -107,6 +133,12 @@ impl Store {
     }
 }
 
+fn valid_scenes(scenes: &[Value]) -> impl Iterator<Item = Scene> {
+    scenes
+        .iter()
+        .filter_map(|scene| Scene::deserialize(scene).ok())
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
@@ -114,6 +146,8 @@ mod tests {
 
     use super::*;
     use crate::testing::Rig;
+
+    const DEPTH: NonZeroUsize = NonZeroUsize::new(100).unwrap();
 
     struct Fixture {
         // The directory is deleted when this is dropped, so it must live as long as the store.
@@ -144,6 +178,7 @@ mod tests {
                     scene: rig.state.scene().clone(),
                     paused: Duration::ZERO,
                     offsets: rig.state.scene_offsets(),
+                    history: rig.state.history().clone(),
                 })
                 .unwrap();
         }
@@ -154,7 +189,7 @@ mod tests {
 
         /// Loads the scene, and returns each zone's setting in the color dialog's syntax.
         fn load(&self) -> [String; 4] {
-            let scene = self.store.load(Color::WHITE).scene;
+            let scene = self.store.load(Color::WHITE, DEPTH).scene;
             Zone::ALL.map(|zone| crate::text::describe(&scene[zone]))
         }
     }
@@ -173,7 +208,16 @@ mod tests {
                 "right": {"Color": "778899"},
                 "extra": {"Color": "AABBCC"},
                 "paused": 0.0,
-                "offsets": []
+                "offsets": [],
+                "history": {
+                    "past": [[
+                        {"Color": "FFFFFF"},
+                        {"Color": "FFFFFF"},
+                        {"Color": "FFFFFF"},
+                        {"Color": "FFFFFF"}
+                    ]],
+                    "future": []
+                }
             })
         );
         assert_eq!(saved.load(), ["112233", "445566", "778899", "AABBCC"]);
@@ -215,9 +259,10 @@ mod tests {
             scene: Scene::filled(&Setting::Color(Color::BLACK)),
             paused: Duration::from_millis(6750),
             offsets: Offsets::from([(period(0.8), -1234.5), (period(5.0), 0.25)]),
+            history: History::new(DEPTH),
         };
         fixture.store.save(&saved).unwrap();
-        assert_eq!(fixture.store.load(Color::WHITE), saved);
+        assert_eq!(fixture.store.load(Color::WHITE, DEPTH), saved);
     }
 
     #[rstest]
@@ -228,9 +273,64 @@ mod tests {
         contents["left"] = json!({"Color": "112233"});
         let saved = Fixture::holding(&contents);
         assert_eq!(saved.load()[0], "112233");
-        let loaded = saved.store.load(Color::WHITE);
+        let loaded = saved.store.load(Color::WHITE, DEPTH);
         assert_eq!(loaded.paused, Duration::ZERO);
         assert_eq!(loaded.offsets, Offsets::new());
+    }
+
+    #[test]
+    fn the_history_loads_as_it_was_saved() {
+        let fixture = Fixture::new();
+        let mut rig = Rig::new();
+        rig.kbdrgb("cycle -t 2 AA00AA 00FF00");
+        rig.kbdrgb("rainbow -z left");
+        rig.kbdrgb("color 112233");
+        rig.state.undo(rig.now);
+        fixture.save(&rig);
+        let loaded = fixture.store.load(Color::WHITE, DEPTH).history;
+        assert_eq!(loaded.to_string(), "2 to undo, 1 to redo");
+        assert_eq!(&loaded, rig.state.history());
+    }
+
+    #[test]
+    fn a_lower_undo_depth_drops_the_oldest_scenes() {
+        let fixture = Fixture::new();
+        let mut rig = Rig::new();
+        for color in ["111111", "222222", "333333"] {
+            rig.kbdrgb(&format!("color {color}"));
+        }
+        fixture.save(&rig);
+        let depth = NonZeroUsize::new(1).unwrap();
+        let history = fixture.store.load(Color::WHITE, depth).history;
+        let newest = Scene::filled(&Setting::Color("222222".parse().unwrap()));
+        assert_eq!(history.past(), &[newest]);
+    }
+
+    #[test]
+    fn an_invalid_scene_in_the_history_is_skipped() {
+        let scene = |color: &str| json!(vec![json!({"Color": color}); 4]);
+        let mut one_bad_zone = scene("222222");
+        one_bad_zone[2] = json!({"Blink": "222222"});
+        let saved = Fixture::holding(&json!({"history": {
+            "past": [scene("111111"), one_bad_zone, [{"Color": "222222"}], 5, scene("333333")],
+            "future": [scene("444444")]
+        }}));
+        let history = saved.store.load(Color::WHITE, DEPTH).history;
+        let solid = |color: &str| Scene::filled(&Setting::Color(color.parse().unwrap()));
+        assert_eq!(history.past(), &[solid("111111"), solid("333333")]);
+        assert_eq!(history.future(), &[solid("444444")]);
+    }
+
+    #[rstest]
+    #[case(json!({}))]
+    #[case(json!({"history": []}))]
+    #[case(json!({"history": {"past": "red", "future": []}}))]
+    fn a_missing_or_invalid_history_is_empty(#[case] mut contents: Value) {
+        contents["left"] = json!({"Color": "112233"});
+        let saved = Fixture::holding(&contents);
+        assert_eq!(saved.load()[0], "112233");
+        let loaded = saved.store.load(Color::WHITE, DEPTH);
+        assert_eq!(loaded.history, History::new(DEPTH));
     }
 
     #[test]

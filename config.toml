@@ -89,7 +89,7 @@
 # The scroll lock LED files. The daemon reads them at startup to check whether scroll lock is on.
 #scroll-glob = "/sys/class/leds/input*::scrolllock/brightness"
 
-# The file that stores each zone's color or effect across restarts.
+# The file that stores each zone's color or effect and the undo history across restarts.
 #state-file = "/var/lib/kbd-rgb/state.json"
 
 # The Unix socket that kbdrgb sends its requests to.

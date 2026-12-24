@@ -134,8 +134,8 @@ rainbows, pulses, and effects that you started earlier: hold Menu, press a key i
 
 **Undo** goes back through the last 100 changes, from Menu combos, the dialog, or `kbdrgb`. Everything
 in one hold of Menu is one change, and so is one `kbdrgb` command. A timed effect (`--for`) is never
-brought back. Its zone goes back to what it was set to before. Redo works until you make a new change. The
-history starts fresh when the daemon restarts.
+brought back. Its zone goes back to what it was set to before. Redo works until you make a new change. You
+can still undo and redo earlier changes after a reboot.
 
 **Caps lock:** while it's on, the left zone stays red with a quick flash of white and the other zones
 are white. Your colors and effects come back when you turn it off. Num lock and scroll lock have no

@@ -12,6 +12,7 @@ use crate::daemon::config::Config;
 use crate::daemon::desktop::{Answer, Desktop, Window};
 use crate::daemon::lights::Lights;
 use crate::daemon::lights::clock::Clock;
+use crate::daemon::lights::history::History;
 use crate::daemon::lights::output::Output;
 use crate::daemon::lights::state::{Changed, Offsets, Scene, State};
 use crate::daemon::lights::store::Store;
@@ -42,7 +43,7 @@ impl Rig {
             Offsets::new(),
             now,
             default_color,
-            config.undo_depth,
+            History::new(config.undo_depth),
             &config.locks,
             config.effects(),
         );
@@ -101,14 +102,14 @@ pub(crate) fn restarted_lights<W: LedWriter>(
 ) -> Lights<W> {
     let store = Store::new(state_file);
     let default_color = config.palette.colors[0];
-    let saved = store.load(default_color);
+    let saved = store.load(default_color, config.undo_depth);
     let clock = Clock::new(saved.paused, real.saturating_duration_since(boot));
     let state = State::new(
         saved.scene,
         saved.offsets,
         boot,
         default_color,
-        config.undo_depth,
+        saved.history,
         &config.locks,
         config.effects(),
     );
