@@ -66,11 +66,9 @@ use self::socket::{Limits, Socket};
 use crate::leds::LedFiles;
 use crate::zone::{Target, Zone};
 
+/// Control the keyboard's colors on a System76 laptop. The kbd-rgb service runs this as root
 #[derive(Debug, Parser)]
-#[command(
-    name = "kbd-rgb-daemon",
-    about = "Control the keyboard's colors on a System76 laptop. The kbd-rgb service runs this as root"
-)]
+#[command(name = "kbd-rgb-daemon")]
 struct Arguments {
     /// The settings file
     #[arg(long, value_name = "PATH", default_value = config::DEFAULT_PATH)]

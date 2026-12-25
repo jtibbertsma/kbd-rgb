@@ -19,12 +19,9 @@ use crate::seconds::{parse_decimal, parse_seconds};
 use crate::text;
 use crate::zone::{PerZone, Target, Zone};
 
+/// Control the keyboard's colors on a System76 laptop
 #[derive(Debug, Parser)]
-#[command(
-    name = "kbdrgb",
-    about = "Control the keyboard's colors on a System76 laptop",
-    after_help = AFTER_HELP
-)]
+#[command(name = "kbdrgb", after_help = AFTER_HELP)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
