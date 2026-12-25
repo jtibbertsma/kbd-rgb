@@ -14,7 +14,7 @@ use crate::action::Action;
 use crate::setting::Setting;
 use crate::zone::PerZone;
 
-pub(crate) const DEFAULT_SOCKET: &str = "/run/kbd-rgb/socket";
+pub(crate) const SOCKET: &str = "/run/kbd-rgb/socket";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Request {

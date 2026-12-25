@@ -77,9 +77,6 @@
 # The name of the virtual keyboard that forwards keys to the desktop.
 #virtual-name = "kbd-rgb virtual keyboard"
 
-# The keyboard's LED directory.
-#led = "/sys/class/leds/system76::kbd_backlight"
-
 # The caps lock LED files. The daemon reads them at startup to check whether caps lock is on.
 #caps-glob = "/sys/class/leds/input*::capslock/brightness"
 
@@ -91,9 +88,6 @@
 
 # The file that stores each zone's color or effect and the undo history across restarts.
 #state-file = "/var/lib/kbd-rgb/state.json"
-
-# The Unix socket that kbdrgb sends its requests to.
-#socket = "/run/kbd-rgb/socket"
 
 # The maximum size of a kbdrgb request, in bytes.
 #max-request = 65536

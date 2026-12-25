@@ -6,7 +6,7 @@ use std::{fs, io};
 use crate::color::Color;
 use crate::zone::Zone;
 
-pub(crate) const DEFAULT_DIRECTORY: &str = "/sys/class/leds/system76::kbd_backlight";
+pub(crate) const DIRECTORY: &str = "/sys/class/leds/system76::kbd_backlight";
 
 pub(crate) trait LedWriter {
     fn write(&mut self, zone: Zone, color: Color) -> io::Result<()>;

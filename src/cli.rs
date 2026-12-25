@@ -328,14 +328,14 @@ struct Paths {
 }
 
 impl Paths {
-    /// The default paths. The tests override them with `KBDRGB_LED` and `KBDRGB_SOCKET`.
+    /// The real paths, unless the tests override them with `KBDRGB_LED` and `KBDRGB_SOCKET`.
     fn from_environment() -> Self {
-        let path = |variable, default: &str| {
-            std::env::var_os(variable).map_or_else(|| default.into(), PathBuf::from)
+        let path = |variable, real: &str| {
+            std::env::var_os(variable).map_or_else(|| real.into(), PathBuf::from)
         };
         Paths {
-            led: path("KBDRGB_LED", leds::DEFAULT_DIRECTORY),
-            socket: path("KBDRGB_SOCKET", request::DEFAULT_SOCKET),
+            led: path("KBDRGB_LED", leds::DIRECTORY),
+            socket: path("KBDRGB_SOCKET", request::SOCKET),
         }
     }
 }

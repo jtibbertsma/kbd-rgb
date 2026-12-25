@@ -13,7 +13,6 @@ use super::locks::{Lock, Locks};
 use crate::color::Color;
 use crate::seconds::format_decimal;
 use crate::setting::{Pattern, Period};
-use crate::{leds, request};
 
 pub(crate) const DEFAULT_PATH: &str = "/etc/kbd-rgb/config.toml";
 
@@ -75,12 +74,10 @@ pub(crate) struct PulseSettings {
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub(crate) struct System {
     pub(crate) virtual_name: String,
-    pub(crate) led: PathBuf,
     pub(crate) caps_glob: String,
     pub(crate) num_glob: String,
     pub(crate) scroll_glob: String,
     pub(crate) state_file: PathBuf,
-    pub(crate) socket: PathBuf,
     pub(crate) max_request: NonZeroUsize,
     #[serde(deserialize_with = "positive_seconds")]
     pub(crate) request_timeout: Duration,
@@ -251,12 +248,10 @@ impl Default for System {
     fn default() -> Self {
         System {
             virtual_name: "kbd-rgb virtual keyboard".to_owned(),
-            led: leds::DEFAULT_DIRECTORY.into(),
             caps_glob: "/sys/class/leds/input*::capslock/brightness".to_owned(),
             num_glob: "/sys/class/leds/input*::numlock/brightness".to_owned(),
             scroll_glob: "/sys/class/leds/input*::scrolllock/brightness".to_owned(),
             state_file: "/var/lib/kbd-rgb/state.json".into(),
-            socket: request::DEFAULT_SOCKET.into(),
             max_request: NonZeroUsize::new(65536).expect("65536 isn't 0"),
             request_timeout: Duration::from_secs(1),
             problem_file: "/run/kbd-rgb/problem.json".into(),
@@ -401,7 +396,7 @@ mod tests {
             .iter()
             .filter(|line| line.contains(" = "))
             .count();
-        assert_eq!(settings, 28, "every setting is in the file");
+        assert_eq!(settings, 26, "every setting is in the file");
         assert_eq!(read(&uncommented.join("\n")), Ok(Config::default()));
     }
 

@@ -63,7 +63,8 @@ use self::locks::Lock;
 use self::problem::Problem;
 use self::sleep::{News, Watcher};
 use self::socket::{Limits, Socket};
-use crate::leds::LedFiles;
+use crate::leds::{self, LedFiles};
+use crate::request;
 use crate::zone::{Target, Zone};
 
 /// Control the keyboard's colors on a System76 laptop. The kbd-rgb service runs this as root
@@ -145,7 +146,7 @@ fn report(problem: &Problem, system: &System, desktop: &dyn Desktop) {
 fn run(config: &Config, keyboard_path: &Path, desktop: &Arc<dyn Desktop>) -> anyhow::Result<()> {
     let system = &config.system;
     let now = Instant::now();
-    let leds = LedFiles::new(&system.led);
+    let leds = LedFiles::new(leds::DIRECTORY);
     // From here on, a signal stops the main loop instead of killing the process, so that the color
     // dialog is closed and the socket file is removed.
     let stop = stop_signals(&[signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT])
@@ -173,8 +174,8 @@ fn run(config: &Config, keyboard_path: &Path, desktop: &Arc<dyn Desktop>) -> any
     let lights = lights::spawn(Lights::new(state, output, store, clock, now))
         .context("can't start the lights thread")?;
 
-    let socket = Socket::bind(&system.socket, &leds.color_file(Zone::Left))
-        .with_context(|| format!("can't create the socket {}", system.socket.display()))?;
+    let socket = Socket::bind(Path::new(request::SOCKET), &leds.color_file(Zone::Left))
+        .with_context(|| format!("can't create the socket {}", request::SOCKET))?;
     let limits = Limits {
         max_request: system.max_request,
         timeout: system.request_timeout,
