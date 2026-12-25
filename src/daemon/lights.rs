@@ -57,6 +57,9 @@ enum Message {
     Sync { reply: Sender<()> },
 }
 
+/// The `lights` thread only ends early if it panics, which aborts the daemon in a release build.
+const THREAD_RUNS: &str = "the lights thread runs while a handle exists";
+
 /// A handle for sending messages to the `lights` thread. Each thread has its own clone.
 #[derive(Debug, Clone)]
 pub(crate) struct LightsHandle {
@@ -65,17 +68,14 @@ pub(crate) struct LightsHandle {
 
 impl LightsHandle {
     pub(crate) fn send(&self, command: Command) {
-        if self.sender.send(Message::Command(command)).is_err() {
-            log::error!("the lights thread has stopped");
-        }
+        self.post(Message::Command(command));
     }
 
-    /// The setting of `zone`, or `None` if the `lights` thread has stopped.
-    pub(crate) fn setting(&self, zone: Zone) -> Option<Setting> {
+    pub(crate) fn setting(&self, zone: Zone) -> Setting {
         self.ask(|reply| Message::Setting { zone, reply })
     }
 
-    pub(crate) fn status(&self) -> Option<PerZone<ZoneStatus>> {
+    pub(crate) fn status(&self) -> PerZone<ZoneStatus> {
         self.ask(|reply| Message::Status { reply })
     }
 
@@ -84,10 +84,14 @@ impl LightsHandle {
         self.ask(|reply| Message::Sync { reply });
     }
 
-    fn ask<T>(&self, message: impl FnOnce(Sender<T>) -> Message) -> Option<T> {
+    fn ask<T>(&self, message: impl FnOnce(Sender<T>) -> Message) -> T {
         let (reply, answer) = mpsc::channel();
-        self.sender.send(message(reply)).ok()?;
-        answer.recv().ok()
+        self.post(message(reply));
+        answer.recv().expect(THREAD_RUNS)
+    }
+
+    fn post(&self, message: Message) {
+        self.sender.send(message).expect(THREAD_RUNS);
     }
 }
 
@@ -295,10 +299,11 @@ impl<W: LedWriter> Lights<W> {
     }
 }
 
-/// Sends a reply to the thread that asked. Sending only fails if that thread has stopped waiting,
-/// so the error is ignored.
+/// Sends a reply to the thread that asked.
 fn answer<T>(reply: &Sender<T>, answer: T) {
-    let _ = reply.send(answer);
+    reply
+        .send(answer)
+        .expect("the thread that asked waits for the reply");
 }
 
 /// Starts the `lights` thread, which owns `lights`. The thread ends when the handle and all of its
@@ -908,9 +913,9 @@ mod tests {
     fn the_thread_answers_questions_about_the_lights() {
         let (handle, _leds, _directory) = spawned(&Config::default());
         handle.send(run("pulse -z right -d 30 00FFAA"));
-        let setting = handle.setting(Right).unwrap();
+        let setting = handle.setting(Right);
         assert_eq!(text::describe(&setting), "pulse 00FFAA 0.5");
-        let status = handle.status().unwrap();
+        let status = handle.status();
         assert_eq!(status[Right].setting, setting);
         assert!(status[Right].time_left.unwrap() > Duration::from_secs(29));
         assert_eq!(status[Left].time_left, None);
@@ -943,15 +948,5 @@ mod tests {
         assert!(!thread.is_finished());
         drop(clone);
         thread.join().unwrap();
-    }
-
-    #[test]
-    fn a_handle_whose_thread_has_stopped_gives_no_answers() {
-        let (sender, inbox) = mpsc::channel();
-        drop(inbox);
-        let handle = LightsHandle { sender };
-        handle.send(Command::Undo);
-        assert_eq!(handle.setting(Left), None);
-        assert_eq!(handle.status(), None);
     }
 }

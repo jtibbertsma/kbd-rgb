@@ -7,7 +7,7 @@ use super::config::Palette;
 use super::desktop::{Answer, Desktop, Window};
 use super::lights::{Command, LightsHandle};
 use crate::text;
-use crate::zone::Target;
+use crate::zone::{Target, Zone};
 
 /// An open color dialog. Dropping it closes the dialog. Only one dialog should be open at a time,
 /// because an older one could be hidden behind other windows.
@@ -49,19 +49,13 @@ fn ask(
     window: &Window,
     palette: &Palette,
 ) {
-    let label = match target {
-        Target::All => "the whole keyboard".to_owned(),
-        Target::Zone(zone) => format!("the {zone} zone"),
+    // The dialog for the whole keyboard initially contains the left zone's setting.
+    let (label, zone) = match target {
+        Target::All => ("the whole keyboard".to_owned(), Zone::Left),
+        Target::Zone(zone) => (format!("the {zone} zone"), zone),
     };
     let prompt = format!("Color or effect for {label}:\n\n{}", palette_text(palette));
-    // The dialog for the whole keyboard initially contains the left zone's setting.
-    let Some(zone) = target.zones().next() else {
-        return;
-    };
-    let Some(setting) = lights.setting(zone) else {
-        return;
-    };
-    let mut entry = text::describe(&setting);
+    let mut entry = text::describe(&lights.setting(zone));
     loop {
         let Answer::Text(typed) = desktop.ask(&prompt, &entry, window) else {
             return;
@@ -150,8 +144,8 @@ mod tests {
             );
         }
 
-        fn setting(&self, zone: crate::zone::Zone) -> String {
-            text::describe(&self.lights.setting(zone).unwrap())
+        fn setting(&self, zone: Zone) -> String {
+            text::describe(&self.lights.setting(zone))
         }
     }
 

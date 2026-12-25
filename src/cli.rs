@@ -16,6 +16,7 @@ use crate::ease::Ease;
 use crate::leds::{self, LedFiles, LedWriter};
 use crate::request::{self, ReadError, Request, Response, ZoneStatus};
 use crate::seconds::{parse_decimal, parse_seconds};
+use crate::setting::Setting;
 use crate::text;
 use crate::zone::{PerZone, Target, Zone};
 
@@ -445,30 +446,36 @@ fn status_text(files: &LedFiles, status: &PerZone<ZoneStatus>) -> String {
             let _ = write!(text, "  (for {:.0}s more)", time_left.as_secs_f64());
         }
         text.push('\n');
-        settings.push(setting);
+        settings.push(status.setting.clone());
     }
-    let _ = writeln!(text, "kbdrgb zones {}", quoted(&settings));
+    text.push_str(&zones_command(&settings));
+    text.push('\n');
     text
 }
 
 /// The output of `status` when the daemon isn't running: the keyboard's current colors.
 fn leds_status(files: &LedFiles) -> Result<String, Failure> {
     let mut text = brightness_line(files);
-    let mut colors = Vec::new();
+    let mut settings = Vec::new();
     for zone in Zone::ALL {
         let color = files
             .color(zone)
             .map_err(|source| Failure::leds(files, source))?;
         let _ = writeln!(text, "{:8}{color}", format!("{zone}:"));
-        colors.push(color);
+        settings.push(Setting::Color(color));
     }
-    let _ = writeln!(text, "kbdrgb zones {}", quoted(&colors));
+    text.push_str(&zones_command(&settings));
+    text.push('\n');
     Ok(text)
 }
 
-fn quoted(words: &[String]) -> String {
-    // Quoting only fails for a word that contains a NUL byte, and settings never contain one.
-    shlex::try_join(words.iter().map(String::as_str)).unwrap_or_else(|_| words.join(" "))
+/// The `kbdrgb zones` command that sets the zones to `settings`, quoted for the shell.
+fn zones_command(settings: &[Setting]) -> String {
+    let settings: Vec<String> = settings.iter().map(text::describe).collect();
+    let words = ["kbdrgb", "zones"]
+        .into_iter()
+        .chain(settings.iter().map(String::as_str));
+    shlex::try_join(words).expect("the text of a setting never contains a NUL byte")
 }
 
 #[cfg(test)]
@@ -811,7 +818,7 @@ mod tests {
 
         fn colors(&self) -> [String; 4] {
             let files = LedFiles::new(&self.paths.led);
-            Zone::ALL.map(|zone| files.color(zone).unwrap())
+            Zone::ALL.map(|zone| files.color(zone).unwrap().to_string())
         }
 
         fn saved(&self) -> serde_json::Value {

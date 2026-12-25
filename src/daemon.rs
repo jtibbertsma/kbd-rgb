@@ -226,10 +226,10 @@ fn clock_zero() -> Instant {
     // `Instant` can't be created from a clock reading, so subtract the reading from the current
     // time. `Instant` uses `CLOCK_MONOTONIC` too, so time spent in suspend doesn't affect the result.
     let now = Instant::now();
-    nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC)
-        .ok()
-        .and_then(|reading| now.checked_sub(Duration::from(reading)))
-        .unwrap_or(now)
+    let reading = nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC)
+        .expect("Linux always has CLOCK_MONOTONIC");
+    now.checked_sub(Duration::from(reading))
+        .expect("an `Instant` can represent the boot time")
 }
 
 /// A stream that becomes readable when the daemon receives one of `signals`. This lets the main

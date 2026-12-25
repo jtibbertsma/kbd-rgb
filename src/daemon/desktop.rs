@@ -3,7 +3,7 @@
 
 use std::io::{self, Read};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
@@ -56,10 +56,10 @@ struct Finished {
 }
 
 impl Window {
-    /// Locks the state. A poisoned lock is ignored, because the lock is only held for short
-    /// sections that can't panic.
     fn state(&self) -> MutexGuard<'_, WindowState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        // A lock is poisoned if a thread panics while holding it. In a release build, a panic aborts
+        // the daemon, so no thread can find a poisoned lock.
+        self.state.lock().expect("the lock isn't poisoned")
     }
 
     /// Closes the open window, and prevents the dialog from opening another one.
@@ -89,7 +89,8 @@ impl Window {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()?;
-            state.process = i32::try_from(child.id()).ok().map(Pid::from_raw);
+            let process = i32::try_from(child.id()).expect("a process ID fits in an i32");
+            state.process = Some(Pid::from_raw(process));
             child
         };
         // Read the output and clear `process` before calling `wait`, because `wait` frees the

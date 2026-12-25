@@ -107,10 +107,7 @@ fn carry_out(request: Request, lights: &LightsHandle) -> Response {
             lights.sync();
             Response::Done
         }
-        Request::Status => match lights.status() {
-            Some(status) => Response::Status(status),
-            None => Response::Rejected("the daemon's lights have stopped".to_owned()),
-        },
+        Request::Status => Response::Status(lights.status()),
     }
 }
 

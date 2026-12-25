@@ -35,9 +35,11 @@ impl LedFiles {
         self.directory.join(format!("color_{zone}"))
     }
 
-    /// The current color of `zone`, as the driver prints it.
-    pub(crate) fn color(&self, zone: Zone) -> io::Result<String> {
-        Ok(fs::read_to_string(self.color_file(zone))?.trim().to_owned())
+    pub(crate) fn color(&self, zone: Zone) -> io::Result<Color> {
+        fs::read_to_string(self.color_file(zone))?
+            .trim()
+            .parse()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
 
     pub(crate) fn brightness(&self) -> io::Result<String> {
@@ -79,8 +81,18 @@ mod tests {
             fs::read_to_string(directory.path().join("color_extra")).unwrap(),
             "FF8800"
         );
-        assert_eq!(leds.color(Zone::Extra).unwrap(), "FF8800");
-        assert_eq!(leds.color(Zone::Left).unwrap(), "FFFFFF");
+        assert_eq!(leds.color(Zone::Extra).unwrap(), Color::new(0xFF, 0x88, 0));
+        assert_eq!(leds.color(Zone::Left).unwrap(), Color::WHITE);
+    }
+
+    #[test]
+    fn a_color_file_that_does_not_contain_a_color_is_an_error() {
+        let directory = directory();
+        fs::write(directory.path().join("color_left"), "FF\08800\n").unwrap();
+        let error = LedFiles::new(directory.path())
+            .color(Zone::Left)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

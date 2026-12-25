@@ -28,8 +28,8 @@ impl Clock {
     }
 
     pub(crate) fn effect_time(&self, real: Instant) -> Instant {
-        // The subtraction only fails if `paused` is longer than the uptime, which `new` prevents.
-        real.checked_sub(self.paused).unwrap_or(real)
+        real.checked_sub(self.paused)
+            .expect("`new` ensures that `paused` is at most the uptime")
     }
 
     pub(super) fn real_time(&self, effect: Instant) -> Instant {
