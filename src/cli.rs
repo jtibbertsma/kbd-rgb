@@ -15,7 +15,7 @@ use crate::color::Color;
 use crate::ease::Ease;
 use crate::leds::{self, LedFiles, LedWriter};
 use crate::request::{self, ReadError, Request, Response, ZoneStatus};
-use crate::seconds::parse_seconds;
+use crate::seconds::{parse_decimal, parse_seconds};
 use crate::text;
 use crate::zone::{PerZone, Target, Zone};
 
@@ -39,8 +39,8 @@ place of --ease for that step: kbdrgb cycle FF0000 FFFF00:ease-in 0000FF:0.9,0,0
 Effects run until their zone gets a new color, and each zone has its own effect and time. Effects \
 with the same colors and --time stay in step, however far apart you start them.
 
-Without the kbd-rgb daemon running, kbdrgb can only set plain colors, set the brightness, and \
-print the colors.";
+Without the kbd-rgb daemon running, kbdrgb can only set plain colors, set the brightness, \
+print the colors, and mix colors.";
 
 #[derive(Debug, Subcommand)]
 enum Command {
@@ -103,6 +103,23 @@ enum Command {
         /// From 0 to 255
         level: u8,
     },
+    /// Print a mix of two colors, without changing the keyboard
+    Mix {
+        /// The first color as RRGGBB
+        #[arg(value_name = "FROM")]
+        from: StepArgument,
+        /// The second color as RRGGBB, or RRGGBB:EASE to set the curve of the fade into it
+        #[arg(value_name = "TO")]
+        to: StepArgument,
+        /// How much of the fade's time has passed, from 0 (the first color) to 1 (the second color)
+        #[arg(value_name = "FRACTION", default_value = "0.5", value_parser = fraction)]
+        fraction: f64,
+        /// The easing curve of the fade, if the second color doesn't have its own: linear, ease,
+        /// ease-in, ease-out, ease-in-out, or a cubic bezier X1,Y1,X2,Y2 with each number from 0
+        /// to 1
+        #[arg(short, long, value_name = "EASE")]
+        ease: Option<Ease>,
+    },
     /// Print the brightness, each zone's color or effect, and a zones command that restores them
     Status,
 }
@@ -137,6 +154,12 @@ fn seconds(text: &str) -> Result<Duration, String> {
         .ok_or_else(|| format!("\"{text}\" isn't a number of seconds like 2 or 0.5."))
 }
 
+fn fraction(text: &str) -> Result<f64, String> {
+    parse_decimal(text)
+        .filter(|fraction| (0.0..=1.0).contains(fraction))
+        .ok_or_else(|| format!("\"{text}\" isn't a number from 0 to 1 like 0.25."))
+}
+
 /// A color written as `COLOR` or `COLOR:CURVE`. `CURVE` is the curve of the fade into `COLOR`.
 #[derive(Debug, Clone, Copy)]
 struct StepArgument(Color, Option<Ease>);
@@ -157,6 +180,13 @@ pub(crate) enum Invocation {
     Ask(Request),
     /// Sets the brightness. `kbdrgb` writes it directly instead of sending it to the daemon.
     Brightness(u8),
+    /// Prints the color of a fade between two colors. This doesn't use the daemon or the keyboard.
+    Mix {
+        from: Color,
+        to: Color,
+        curve: Ease,
+        fraction: f64,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -198,6 +228,19 @@ where
     let action = match cli.command.unwrap_or(Command::Status) {
         Command::Status => return Ok(Invocation::Ask(Request::Status)),
         Command::Brightness { level } => return Ok(Invocation::Brightness(level)),
+        Command::Mix {
+            from: StepArgument(from, _),
+            to: StepArgument(to, curve),
+            fraction,
+            ease,
+        } => {
+            return Ok(Invocation::Mix {
+                from,
+                to,
+                curve: curve.or(ease).unwrap_or(Ease::LINEAR),
+                fraction,
+            });
+        }
         Command::Zones { settings, fade } => {
             return Ok(Invocation::Ask(Request::Run(zone_actions(
                 &settings, &fade,
@@ -338,6 +381,12 @@ fn carry_out(invocation: Invocation, paths: &Paths) -> Result<String, Failure> {
                 .map_err(|source| Failure::leds(&files, source))?;
             return Ok(String::new());
         }
+        Invocation::Mix {
+            from,
+            to,
+            curve,
+            fraction,
+        } => return Ok(format!("{}\n", from.mix(to, curve.at(fraction)))),
         Invocation::Ask(request) => request,
     };
     match request::send(&paths.socket, &request, ANSWER_TIMEOUT) {
@@ -649,6 +698,16 @@ mod tests {
     #[case(&["brightness"])]
     #[case(&["brightness", "300"])]
     #[case(&["brightness", "9", "-e", "ease"])]
+    #[case(&["mix"])]
+    #[case(&["mix", "FF0000"])]
+    #[case(&["mix", "FF0000", "zzz"])]
+    #[case(&["mix", "FF0000", "0000FF:bouncy"])]
+    #[case(&["mix", "FF0000", "0000FF", "1.1"])]
+    #[case(&["mix", "FF0000", "0000FF", "-0.5"])]
+    #[case(&["mix", "FF0000", "0000FF", "nan"])]
+    #[case(&["mix", "FF0000", "0000FF", "0.5", "0.5"])]
+    #[case(&["mix", "FF0000", "0000FF", "-z", "left"])]
+    #[case(&["mix", "FF0000", "0000FF", "-e", "bouncy"])]
     #[case(&["status", "-z", "left"])]
     fn a_command_that_cannot_work_is_rejected(#[case] arguments: &[&str]) {
         assert!(
@@ -666,6 +725,7 @@ mod tests {
     #[case(&["color", "-z", "top", "FF0000"], "\"top\" isn't a zone.")]
     #[case(&["cycle", "AA00AA", "zzz"], "\"zzz\" isn't a color.")]
     #[case(&["pulse", "FF0000", "-e", "bouncy"], "\"bouncy\" isn't an easing curve.")]
+    #[case(&["mix", "FF0000", "0000FF", "2"], "\"2\" isn't a number from 0 to 1 like 0.25.")]
     fn the_rejection_says_what_is_wrong(#[case] arguments: &[&str], #[case] reason: &str) {
         let error = parse(arguments.iter().copied()).unwrap_err().to_string();
         assert!(error.contains(reason), "{arguments:?} gave {error}");
@@ -857,6 +917,27 @@ mod tests {
                 "100"
             );
         }
+    }
+
+    #[rstest]
+    #[case("mix 000000 FFFFFF", "808080\n")]
+    #[case("mix FF0000 0000FF 0", "FF0000\n")]
+    #[case("mix FF0000 0000FF 0.25", "BF0040\n")]
+    #[case("mix FF0000 0000FF 1", "0000FF\n")]
+    #[case("mix FF0000:ease-in 0000FF 0.25", "BF0040\n")]
+    #[case("mix 000000 FFFFFF:ease-in 0", "000000\n")]
+    #[case("mix 000000 FFFFFF:ease-in", "505050\n")]
+    #[case("mix 000000 FFFFFF:ease-in 1", "FFFFFF\n")]
+    #[case("mix 000000 FFFFFF -e ease-in", "505050\n")]
+    #[case("mix 000000 FFFFFF:linear -e ease-in", "808080\n")]
+    #[case("mix 000000:linear FFFFFF --ease ease-in", "505050\n")]
+    fn mix_prints_a_color_without_the_daemon_or_the_keyboard(
+        #[case] line: &str,
+        #[case] output: &str,
+    ) {
+        let fixture = Fixture::without_daemon();
+        std::fs::remove_dir_all(&fixture.paths.led).unwrap();
+        assert_eq!(fixture.kbdrgb(line), Ok(output.to_owned()));
     }
 
     /// A fixture for each way that the daemon can be missing: there is no socket file, the socket

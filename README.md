@@ -53,6 +53,7 @@ kbdrgb rainbow -t 0.3                      # hues flowing across the zones, twic
 kbdrgb pulse 00FFFF -z extra -d 10         # breathe the numpad for 10 seconds
 kbdrgb pulse 00FFFF -t 1.5 -e ease-in-out  # breathe slowly, easing in and out
 kbdrgb brightness 128                      # 0-255, whole keyboard
+kbdrgb mix FF0000 0000FF 0.25              # print the color a quarter of the way from red to blue
 kbdrgb status                              # each zone's color or effect (the default)
 ```
 
@@ -61,7 +62,7 @@ kbdrgb status                              # each zone's color or effect (the de
 | `-z`, `--zone ZONE` | `left`, `center`, `right`, `extra` (numpad), or `all` (the default) | `color`, `cycle`, `rainbow`, `pulse` |
 | `-t`, `--time SECONDS` | seconds to fade from one color to the next | `color` (default 0, which sets it at once), `zones`, `cycle` (1), `rainbow` (0.6), `pulse` (0.5) |
 | `-d`, `--for SECONDS` | stop after this long, keeping the color it stopped on | `cycle`, `rainbow`, `pulse` |
-| `-e`, `--ease EASE` | how each fade speeds up and slows down (see [Easing](#easing)) | `color` (with `-t`), `zones`, `cycle`, `rainbow`, `pulse` |
+| `-e`, `--ease EASE` | how each fade speeds up and slows down (see [Easing](#easing)) | `color` (with `-t`), `zones`, `cycle`, `rainbow`, `pulse`, `mix` |
 
 Effects keep going, even after a reboot, until their zone gets a new color. Each zone has its own effect
 and time. Effects with the same colors and `--time` stay in step, however far apart you start them.
@@ -85,7 +86,12 @@ effect. While nothing is fading, it's the most central zone that the last change
 central, the order is center, right, left, numpad. While a lock key is on, the daemon picks the zone the
 same way, but the lock indicator's setting of a zone replaces the zone's own setting.
 
-Without the daemon running, `kbdrgb` can only set plain colors, set the brightness, and print the colors.
+`mix` prints the color that a fade from the first color to the second color has after a fraction of its
+time, from 0 to 1. The default is 0.5. It doesn't change the keyboard. You can set the fade's
+[easing curve](#easing) with `-e` or on the second color, like `kbdrgb mix FF0000 0000FF:ease-in 0.25`.
+
+Without the daemon running, `kbdrgb` can only set plain colors, set the brightness, print the colors, and
+mix colors.
 
 ### Easing
 
@@ -97,7 +103,7 @@ draws them). A fading zone gets a new color at most 10 times a second (see the `
 [setting](#settings)), so curves are easiest to see on fades of a second or more.
 
 `--ease` sets the curve for every fade. `COLOR:CURVE` sets the curve for fading into that one color, and
-works with `color`, `cycle`, and `zones`:
+works with `color`, `cycle`, `zones`, and the second color of `mix`:
 
 ```sh
 # ease into yellow, snap into blue, then back to red at a steady pace
