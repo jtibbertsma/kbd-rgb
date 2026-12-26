@@ -62,7 +62,7 @@ use self::lights::{Command, Lights, LightsHandle};
 use self::locks::Lock;
 use self::problem::Problem;
 use self::sleep::{News, Watcher};
-use self::socket::{Limits, Socket};
+use self::socket::Socket;
 use crate::leds::{self, LedFiles};
 use crate::request;
 use crate::zone::{Target, Zone};
@@ -176,12 +176,8 @@ fn run(config: &Config, keyboard_path: &Path, desktop: &Arc<dyn Desktop>) -> any
 
     let socket = Socket::bind(Path::new(request::SOCKET), &leds.color_file(Zone::Left))
         .with_context(|| format!("can't create the socket {}", request::SOCKET))?;
-    let limits = Limits {
-        max_request: system.max_request,
-        timeout: system.request_timeout,
-    };
     socket
-        .serve(lights.clone(), limits)
+        .serve(lights.clone())
         .context("can't start the socket thread")?;
 
     let device = evdev::Device::open(keyboard_path)

@@ -1,6 +1,5 @@
 //! The daemon's Unix socket, and the `socket` thread that handles requests from `kbdrgb`.
 
-use std::num::NonZeroUsize;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -46,7 +45,7 @@ impl Socket {
     }
 
     /// Starts the `socket` thread, which handles one request at a time until the daemon exits.
-    pub(crate) fn serve(&self, lights: LightsHandle, limits: Limits) -> io::Result<JoinHandle<()>> {
+    pub(crate) fn serve(&self, lights: LightsHandle) -> io::Result<JoinHandle<()>> {
         let listener = self.listener.try_clone()?;
         thread::Builder::new()
             .name("socket".to_owned())
@@ -54,7 +53,7 @@ impl Socket {
                 for connection in listener.incoming() {
                     match connection {
                         Ok(stream) => {
-                            if let Err(error) = answer(&stream, &lights, limits) {
+                            if let Err(error) = answer(&stream, &lights) {
                                 log::warn!("kbdrgb request failed: {error}");
                             }
                         }
@@ -75,19 +74,10 @@ impl Drop for Socket {
     }
 }
 
-/// The limits on one `kbdrgb` connection.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Limits {
-    /// The maximum size of a request, in bytes.
-    pub(crate) max_request: NonZeroUsize,
-    /// The maximum time for a request.
-    pub(crate) timeout: Duration,
-}
-
-fn answer(stream: &UnixStream, lights: &LightsHandle, limits: Limits) -> io::Result<()> {
-    stream.set_read_timeout(Some(limits.timeout))?;
-    stream.set_write_timeout(Some(limits.timeout))?;
-    let response = match request::read(stream, limits.max_request.get()) {
+fn answer(stream: &UnixStream, lights: &LightsHandle) -> io::Result<()> {
+    stream.set_read_timeout(Some(request::REQUEST_TIMEOUT))?;
+    stream.set_write_timeout(Some(request::REQUEST_TIMEOUT))?;
+    let response = match request::read(stream, request::MAX_REQUEST) {
         Ok(request) => carry_out(request, lights),
         Err(ReadError::Io(error)) => return Err(error),
         Err(error) => Response::Rejected(error.to_string()),
@@ -129,17 +119,8 @@ mod tests {
         directory: tempfile::TempDir,
     }
 
-    const TIMEOUT: Duration = Duration::from_secs(2);
-
     impl Fixture {
         fn new() -> Self {
-            Fixture::with(Limits {
-                max_request: NonZeroUsize::new(65536).unwrap(),
-                timeout: TIMEOUT,
-            })
-        }
-
-        fn with(limits: Limits) -> Self {
             let directory = tempfile::tempdir().unwrap();
             let color_file = directory.path().join("color_left");
             fs::write(&color_file, "FFFFFF").unwrap();
@@ -154,7 +135,7 @@ mod tests {
             let handle = crate::daemon::lights::spawn(lights).unwrap();
             let socket =
                 Socket::bind(&directory.path().join("run").join("socket"), &color_file).unwrap();
-            socket.serve(handle, limits).unwrap();
+            socket.serve(handle).unwrap();
             Fixture {
                 socket,
                 leds,
@@ -163,7 +144,7 @@ mod tests {
         }
 
         fn send(&self, request: &Request) -> Response {
-            request::send(&self.socket.path, request, TIMEOUT).unwrap()
+            request::send(&self.socket.path, request, request::RESPONSE_TIMEOUT).unwrap()
         }
 
         fn send_text(&self, text: &str) -> Response {
@@ -227,22 +208,14 @@ mod tests {
 
     #[test]
     fn a_request_longer_than_the_limit_is_rejected() {
-        let limits = Limits {
-            max_request: NonZeroUsize::new(64).unwrap(),
-            timeout: TIMEOUT,
-        };
-        let fixture = Fixture::with(limits);
-        let response = fixture.send(&Request::Run(actions("cycle FF0000 00FF00 0000FF FFFF00")));
+        let fixture = Fixture::new();
+        let response = fixture.send_text(&"x".repeat(request::MAX_REQUEST + 1));
         assert_eq!(response, Response::Rejected("command too long".to_owned()));
     }
 
     #[test]
     fn a_client_that_sends_nothing_does_not_stop_the_next_one() {
-        let limits = Limits {
-            max_request: NonZeroUsize::new(65536).unwrap(),
-            timeout: Duration::from_millis(50),
-        };
-        let fixture = Fixture::with(limits);
+        let fixture = Fixture::new();
         let silent = UnixStream::connect(&fixture.socket.path).unwrap();
         assert_eq!(
             fixture.send(&Request::Run(actions("color 123456"))),

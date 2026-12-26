@@ -78,9 +78,6 @@ pub(crate) struct System {
     pub(crate) num_glob: String,
     pub(crate) scroll_glob: String,
     pub(crate) state_file: PathBuf,
-    pub(crate) max_request: NonZeroUsize,
-    #[serde(deserialize_with = "positive_seconds")]
-    pub(crate) request_timeout: Duration,
     pub(crate) problem_file: PathBuf,
     pub(crate) report_after: NonZeroU32,
     #[serde(deserialize_with = "positive_seconds")]
@@ -252,8 +249,6 @@ impl Default for System {
             num_glob: "/sys/class/leds/input*::numlock/brightness".to_owned(),
             scroll_glob: "/sys/class/leds/input*::scrolllock/brightness".to_owned(),
             state_file: "/var/lib/kbd-rgb/state.json".into(),
-            max_request: NonZeroUsize::new(65536).expect("65536 isn't 0"),
-            request_timeout: Duration::from_secs(1),
             problem_file: "/run/kbd-rgb/problem.json".into(),
             report_after: NonZeroU32::new(3).expect("3 isn't 0"),
             stable_after: Duration::from_secs(30),
@@ -396,7 +391,7 @@ mod tests {
             .iter()
             .filter(|line| line.contains(" = "))
             .count();
-        assert_eq!(settings, 26, "every setting is in the file");
+        assert_eq!(settings, 24, "every setting is in the file");
         assert_eq!(read(&uncommented.join("\n")), Ok(Config::default()));
     }
 

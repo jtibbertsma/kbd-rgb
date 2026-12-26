@@ -89,12 +89,6 @@
 # The file that stores each zone's color or effect and the undo history across restarts.
 #state-file = "/var/lib/kbd-rgb/state.json"
 
-# The maximum size of a kbdrgb request, in bytes.
-#max-request = 65536
-
-# The time that kbdrgb has to send its request.
-#request-timeout = 1.0
-
 # The file that stores the current startup problem across restarts.
 #problem-file = "/run/kbd-rgb/problem.json"
 

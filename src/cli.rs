@@ -367,8 +367,6 @@ impl Failure {
     }
 }
 
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
-
 /// Runs the command, and returns the text to print.
 fn carry_out(invocation: Invocation, paths: &Paths) -> Result<String, Failure> {
     let mut files = LedFiles::new(&paths.led);
@@ -387,7 +385,7 @@ fn carry_out(invocation: Invocation, paths: &Paths) -> Result<String, Failure> {
         } => return Ok(format!("{}\n", from.mix(to, curve.at(fraction)))),
         Invocation::Ask(request) => request,
     };
-    match request::send(&paths.socket, &request, ANSWER_TIMEOUT) {
+    match request::send(&paths.socket, &request, request::RESPONSE_TIMEOUT) {
         Ok(Response::Done) => Ok(String::new()),
         Ok(Response::Status(status)) => Ok(status_text(&files, &status)),
         Ok(Response::Rejected(reason)) => Err(Failure::Rejected(reason)),
@@ -786,7 +784,7 @@ mod tests {
         }
 
         fn with_daemon() -> Self {
-            use crate::daemon::socket::{Limits, Socket};
+            use crate::daemon::socket::Socket;
             let mut fixture = Fixture::without_daemon();
             let files = LedFiles::new(&fixture.paths.led);
             let state_file = fixture.directory.path().join("state.json");
@@ -800,11 +798,7 @@ mod tests {
             let lights = crate::daemon::lights::spawn(lights).unwrap();
             let socket =
                 Socket::bind(&fixture.paths.socket, &files.color_file(Zone::Left)).unwrap();
-            let limits = Limits {
-                max_request: config.system.max_request,
-                timeout: config.system.request_timeout,
-            };
-            socket.serve(lights, limits).unwrap();
+            socket.serve(lights).unwrap();
             fixture.daemon = Some(socket);
             fixture
         }

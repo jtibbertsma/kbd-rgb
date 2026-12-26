@@ -16,6 +16,18 @@ use crate::zone::PerZone;
 
 pub(crate) const SOCKET: &str = "/run/kbd-rgb/socket";
 
+/// The maximum size of a request, in bytes.
+pub(crate) const MAX_REQUEST: usize = 65536;
+
+/// The time that the daemon waits for a client to send its request.
+///
+/// This must be shorter than `RESPONSE_TIMEOUT`. The daemon handles one connection at a time, so if a
+/// client sends nothing, `kbdrgb` has to wait until this timeout expires.
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The time that `kbdrgb` waits for the daemon's response.
+pub(crate) const RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Request {
     /// Runs the actions as one undo step.
