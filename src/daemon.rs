@@ -185,16 +185,16 @@ fn run(config: &Config, keyboard_path: &Path, desktop: &Arc<dyn Desktop>) -> any
     let name = device.name().unwrap_or("unnamed").to_owned();
     let virtual_keyboard = Uinput::create(&system.virtual_name, &Features::of(&device))
         .context("can't create the virtual keyboard")?;
-    // The desktop takes a moment to detect the virtual keyboard, and it would miss any keys
-    // forwarded before then. Wait before the main loop starts and grabs the keyboard.
-    thread::sleep(Duration::from_millis(500));
-    let forwarding = virtual_keyboard
+    let virtual_path = virtual_keyboard
         .path()
         .map_or_else(|_| "?".into(), |path| path.display().to_string());
     log::info!(
-        "forwarding keys from {} ({name}) through {forwarding}",
+        "created the virtual keyboard {virtual_path} for {} ({name})",
         keyboard_path.display()
     );
+    // The desktop takes a moment to detect the virtual keyboard, and it would miss any keys
+    // forwarded before then. Wait before the main loop starts and grabs the keyboard.
+    thread::sleep(Duration::from_millis(500));
 
     let sleep = sleep::spawn(zbus::connection::Builder::system, sleep::RETRY)
         .context("can't start the sleep thread")?;
